@@ -1,0 +1,13 @@
+#!/bin/sh
+# мок nslookup: любой домен резолвится в 203.0.113.9; имя с "fail" не резолвится.
+for a in "$@"; do
+	case "$a" in
+		*fail*) exit 1;;
+	esac
+done
+printf 'Server:    127.0.0.1\n'
+printf 'Address:   127.0.0.1:53\n'
+printf '\n'
+printf 'Name:      test.example\n'
+printf 'Address:   203.0.113.9\n'
+exit 0

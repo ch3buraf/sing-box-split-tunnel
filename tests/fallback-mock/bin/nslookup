@@ -1,0 +1,17 @@
+#!/bin/sh
+# мок nslookup: домен -> IP из $SBFALL_DNS_MAP в формате "домен=IP домен=IP ..."
+map="${SBFALL_DNS_MAP:-}"
+for pair in $map; do
+	d=${pair%%=*}
+	ip=${pair#*=}
+	if [ "$1" = "$d" ]; then
+		echo "Server:	127.0.0.1"
+		echo "Address:	127.0.0.1#53"
+		echo ""
+		echo "Name:      $d"
+		echo "Address: $ip"
+		exit 0
+	fi
+done
+echo ";; connection timed out; no servers could be reached" >&2
+exit 1

@@ -1,0 +1,9 @@
+#!/bin/sh
+# мок ip: выдаёт строку default-маршрута с gateway и src из env.
+# SBFALL_NO_WAN=1 -> src нет (нет WAN-адреса: bind невозможен).
+if [ "${SBFALL_NO_WAN:-0}" = "1" ]; then
+	echo "default via ${SBFALL_GW:-192.168.0.1} dev wan  metric 1"
+else
+	echo "default via ${SBFALL_GW:-192.168.0.1} dev wan  metric 1 src ${SBFALL_WAN:-192.168.0.2}"
+fi
+exit 0

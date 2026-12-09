@@ -1,0 +1,6 @@
+#!/bin/sh
+# мок ip: только "-4 route show default" (WAN-адрес для connect-bind-addr, правило 5).
+if [ "$1" = "-4" ] && [ "$2" = "route" ] && [ "$3" = "show" ]; then
+	printf 'default via 192.168.1.1 dev wan1_4096 src 192.168.0.2\n'
+fi
+exit 0

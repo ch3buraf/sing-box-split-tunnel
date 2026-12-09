@@ -1,0 +1,7 @@
+#!/bin/sh
+# мок sing-box: «rule-set compile --output X <src>» — провал при MOCK_SB_FAIL=1 или если в src нет ни domain_suffix, ни ip_cidr
+[ "$1" = "rule-set" ] && [ "$2" = "compile" ] || exit 1
+out=$4; src=$5
+[ "${MOCK_SB_FAIL:-0}" = "1" ] && { echo "FATAL mock compile" >&2; exit 1; }
+grep -qE '"(domain|domain_suffix|ip_cidr)"' "$src" || exit 1
+: > "$out"

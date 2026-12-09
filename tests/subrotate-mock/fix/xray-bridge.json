@@ -1,0 +1,164 @@
+{
+ "log": {
+  "loglevel": "warning"
+ },
+ "inbounds": [
+  {
+   "tag": "in-pay-prova-NL",
+   "listen": "127.0.0.1",
+   "port": 10881,
+   "protocol": "socks"
+  },
+  {
+   "tag": "in-pay-provb-2",
+   "listen": "127.0.0.1",
+   "port": 10882,
+   "protocol": "socks"
+  }
+ ],
+ "outbounds": [
+  {
+   "tag": "direct",
+   "protocol": "freedom"
+  },
+  {
+   "tag": "pay-prova-NL",
+   "protocol": "vless",
+   "settings": {
+    "vnext": [
+     {
+      "address": "nl.prova.example",
+      "port": 443,
+      "users": [
+       {
+        "id": "22222222-2222-4222-8222-222222222222",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
+       }
+      ]
+     }
+    ]
+   },
+   "streamSettings": {
+    "network": "tcp",
+    "security": "reality",
+    "realitySettings": {
+     "serverName": "nl.prova.example",
+     "publicKey": "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+     "shortId": "0a0b",
+     "fingerprint": "firefox"
+    },
+    "sockopt": {
+     "interface": "wan0"
+    }
+   }
+  },
+  {
+   "tag": "pay-prova-SE",
+   "protocol": "vless",
+   "settings": {
+    "vnext": [
+     {
+      "address": "se.prova.example",
+      "port": 443,
+      "users": [
+       {
+        "id": "33333333-3333-4333-8333-333333333333",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
+       }
+      ]
+     }
+    ]
+   },
+   "streamSettings": {
+    "network": "tcp",
+    "security": "reality",
+    "realitySettings": {
+     "serverName": "se.prova.example",
+     "publicKey": "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+     "shortId": "0c0d",
+     "fingerprint": "firefox"
+    },
+    "sockopt": {
+     "interface": "wan0"
+    }
+   }
+  },
+  {
+   "tag": "pay-provb-2",
+   "protocol": "vless",
+   "settings": {
+    "vnext": [
+     {
+      "address": "198.51.100.120",
+      "port": 443,
+      "users": [
+       {
+        "id": "44444444-4444-4444-8444-444444444444",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
+       }
+      ]
+     }
+    ]
+   },
+   "streamSettings": {
+    "network": "tcp",
+    "security": "reality",
+    "realitySettings": {
+     "serverName": "x1.provb.example",
+     "publicKey": "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+     "shortId": "f00d",
+     "fingerprint": "firefox"
+    },
+    "sockopt": {
+     "interface": "wan0"
+    }
+   }
+  },
+  {
+   "tag": "pay-provb-3",
+   "protocol": "vless",
+   "settings": {
+    "vnext": [
+     {
+      "address": "198.51.100.106",
+      "port": 443,
+      "users": [
+       {
+        "id": "44444444-4444-4444-8444-444444444444",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision"
+       }
+      ]
+     }
+    ]
+   },
+   "streamSettings": {
+    "network": "tcp",
+    "security": "reality",
+    "realitySettings": {
+     "serverName": "x2.provb.example",
+     "publicKey": "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
+     "shortId": "beef",
+     "fingerprint": "firefox"
+    },
+    "sockopt": {
+     "interface": "wan0"
+    }
+   }
+  }
+ ],
+ "routing": {
+  "rules": [
+   {
+    "type": "field",
+    "inboundTag": [
+     "in-pay-prova-NL"
+    ],
+    "outboundTag": "pay-prova-NL"
+   }
+  ]
+ }
+}

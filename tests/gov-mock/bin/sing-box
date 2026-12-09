@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Мок sing-box (check_conf): rc из MOCK_CHECK_FAIL
+exit "${MOCK_CHECK_FAIL:-0}"

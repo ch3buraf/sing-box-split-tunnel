@@ -1,0 +1,975 @@
+#!/bin/sh
+# /opt/etc/subhub-pool — governor пула urltest (16.11 v2; 18.11 v3 +GUARD; 19.11 v4 +clash_api;
+# 26.11 v4.6 «липкий»; 26.11 v4.7 «сервисы + скорость»: tg/dc/gpt/yt каждый тик, рейтинг
+# кандидатов по 4 сервисам, выбор быстрейшего с разведкой при хронической медлительности;
+# 05.12 v4.8 «антифлап»: 204-проба YT_FAIL_TICKS тиков подряд, разведка не чаще 90 мин).
+# Крон: * * * * * (было */5). Владеет роутингом нод: ПРИОРИТЕТНО runtime-переключение селектора
+# через clash_api (127.0.0.1:9090, есть в 1.14 из /tmp) — НОЛЬ рестартов, сессии не рвутся.
+# Legacy-путь (демоты+рестарты, GUARD last-alive) — только когда API недоступен (1.12 после ребута).
+# SSOT out/FINAL/ax3000-config.json = каталог нод; состав пула деплой сохраняет (--keep-pool).
+#
+# 18.11 (v3, «спираль №3»): демот ЕДИНСТВЕННОЙ живой ноды -> [BY] -> BY мертва -> «сеть мертва»
+# (3 ручных восстановления за день). GUARD last-alive: если после демотов в пуле останутся
+# только аварийные ноды/пусто — демот откатывается; оживает нода — urltest вернётся сам.
+#
+# ИНЦИДЕНТ 16.11 («часть видео на YouTube не грузится»):
+#   мёртвая нода оставалась в пуле, потому что демот отменялся при «пул < 2»
+#   ("CRIT: демот ... оставил бы пул < 2 — пропускаю"). Итог: urltest воет
+#   таймаутами (300+ за тик), watchdog рестартует sing-box («urltest залип»),
+#   DoH через прокси дохнет -> не резолвятся googlevideo -> видео не идёт.
+#   Отдельно: egress-IP прыгает между нодами -> подпись SABR (привязана к IP) протухает.
+#
+# v4.6 (26.11) — по разбору журнала за сутки (~30 прыжков селектора, реакции по 5–15 минут):
+#   1) СИГНАЛЫ ТОЛЬКО ЗА ПОСЛЕДНИЕ WINDOW СЕКУНД И ТОЛЬКО ТЕКУЩЕГО PID. Окно logread — это СТРОКИ,
+#      а не время: у ноды US «таймауты 13» висели в окне 4 часа, и после каждого RELEASE governor
+#      через 5 минут переключал снова — пинг-понг DE<->US весь день (смена egress-IP каждые
+#      10–15 минут: SABR-подписи YouTube протухают, аккаунты видят «один человек из трёх стран»).
+#   2) ЛИПКОСТЬ: закреплённая здоровая нода ДЕРЖИТСЯ, авто-RELEASE в auto нет (возврат = лишний
+#      прыжок egress). Если urltest сам ушёл с ноды (провал пробы) — новый выбор закрепляется,
+#      чтобы не прыгать обратно на отдохнувшую флапающую ноду.
+#   3) ТИК РАЗ В МИНУТУ + реальная проба трафика КАЖДЫЙ тик (204 через клиентский путь :9091,
+#      вместе с резолвом). Было: сбой надо подтвердить на двух 5-минутных тиках = 10 минут
+#      слепоты; и выход `api_cooling_down && exit 0` ДО проверки здоровья закреплённой ноды
+#      (26.11 13:35–13:45: закреплённая JP была мертва для трафика, governor выходил молча).
+#   4) Тяжёлая проба раз в HEAVY_EVERY тиков: 64КБ одним соединением (ловит «лёгкие пробы
+#      проходят, длинные мрут», 19.11 19:45) + OpenAI/ChatGPT (403 = выход для ИИ забанен).
+#   5) free-auto — только когда ни одна платная нода не прошла пробы (как в v4.5).
+#   6) Lock против параллельных тиков: ватчдог звал governor вручную одновременно с кроном —
+#      два API-SWITCH в одну секунду (26.11 14:55:16). Диагностика внутри failover больше не
+#      теряется: результат через переменную, а не через echo в $(...).
+#
+# v4.7 (26.11) — «быстрейший сервер, где доступны Telegram/Discord/ChatGPT/YouTube»:
+#   1) СЕРВИС-ПРОВЕРКА КАЖДЫЙ ТИК на реальном трафике текущей ноды (:9091, параллельно):
+#      tg/dc/gpt коды ответа; провал сервиса ДВА тика подряд = деградация (антифлап,
+#      счётчики $ST/api-svc-fail.<svc>). yt = старая probe204 (204 x3). Клиентская
+#      доступность видна только на реальном трафике: clash API коды ответа не проверяет.
+#   2) РЕЙТИНГ КАНДИДАТОВ (тяжёлый тик + принудительно при failover): для каждого не в
+#      кулдауне — 4 delay-пробы (yt/tg/dc/gpt) параллельно через clash API, timeout 5000.
+#      svc_ok 0-4, задержка = МАКСИМАЛЬНАЯ из четырёх (худший сервис определяет опыт).
+#      Файл $ST/api-score/<тег>: "svc_ok delay". Пригоден: svc_ok=4 (free-auto >= 3).
+#   3) ВЫБОР ПРИ ПЕРЕКЛЮЧЕНИИ: среди пригодных — скорость за последние 6 ч (desc),
+#      затем минимальная задержка. После переключения — сокращённая проверка (yt + коды
+#      tg/dc/gpt; gpt 403 = кулдаун) + замер скорости (500КБ) -> $ST/api-speed/<тег>.
+#   4) РАЗВЕДКА «БЫСТРЕЙШЕГО» без лишних прыжков: на тяжёлом тике здоровая нода медленнее
+#      SLOW_MBPS два тяжёлых тика подряд (и не раньше SCOUT_THROTTLE) — переключиться на
+#      лучший пригодный, замерить; быстрее в 1.3 раза -> остаёмся, иначе вернулись.
+#   Формат событий журнала (парсит diag-ax3000.py) не менялся: API-SWITCH/RESWITCH/
+#   RECOVER/RELEASE/STICKY/HOLD + «деградировала»; новое: API-DEGRADED, API-SPEED.
+#
+# v4.8 (05.12) — антифлап по 204-пробе и разведке скорости. Симптом владельца: Discord —
+#   звук рвётся, связь держится. За 05.12 governor сменил egress 24+ раз (13 API-SWITCH +
+#   11 API-SPEED): каждый прыжок рвёт голосовой поток (UDP mark 0x2a -> tun10 -> proxy).
+#   1) probe204 должна не пройти YT_FAIL_TICKS тиков подряд (было: один тик = деградация).
+#      Сервисы уже считались по SVC_FAIL_TICKS, а 204 — нет: асимметрия.
+#   2) SCOUT_THROTTLE 30 -> 90 мин: при дневной просадке пути (0.8–1.6 Мбит/с, правило 45)
+#      разведка срабатывала каждые полчаса и гоняла селектор по кругу.
+#   Формат событий журнала (парсит diag-ax3000.py) не менялся; новое: API-YT-WAIT.
+#
+# СИГНАЛ ЖИЗНИ = ТАЙМАУТЫ sing-box В ЛОГЕ (не curl к IP!):
+#   urltest пробует КАЖДУЮ ноду пула -> мёртвая нода даёт таймауты, даже не будучи выбранной.
+#   Прямой curl к IP ноды — НЕГОДНЫЙ тест (железное правило №3): живая нода LT отдаёт RC=28,
+#   потому что провайдер/MTS режет обычный TLS, а REALITY-клиент проходит.
+#
+# Гарантии legacy-пути: в пуле >= MIN_MEMBERS (иначе CRIT в лог); check-fail -> откат;
+# POOLTEST=1 -> песочница /tmp (legacy, без рестартов). APITEST=1 -> песочница /tmp, API жив
+# (тесты на моках: test-subhub-pool.sh на ПК).
+# Тест: POOLTEST=1 [EMERGTEST=1] sh /opt/etc/subhub-pool
+
+CONF=/etc/sing-box/config.json
+STATE=/opt/etc/subhub-pool-state
+LOG=/opt/var/log/subhub/subhub.log
+THRESH=5        # таймаутов за окно -> флаппер (01.12: живая нода даёт 0 (замер 27.11: 0,21-0,24 с 10/10);
+                # 5 dial-таймаутов = ~25 с мёртвых окон за 6 мин — голос Discord уже отпадает,
+                # при 10 волновые флапы SE не дотягивали порог и governor держал мёртвую ноду)
+THRESH_HARD=30  # таймаутов за окно -> мёртвая (демот ВСЕГДА)
+WINDOW=360      # окно сигналов, сек: переживает паузу между пакетами шторма, старьё не копится
+MIN_MEMBERS=2   # минимум членов пула
+BASECOOL=21600  # базовый кулдаун ре-промо: 6ч
+MAXCOOL=172800  # потолок: 48ч
+EMERG_NODE=pay-provc2-RU  # аварийная нода legacy-режима (27.11: BY мертва и ушла из подписок;
+                          # владелец: выбор только по гео РФ/BY — единственная живая такая в подписках)
+API_COOLDOWN=900        # v4.6: после провала нода 15 мин не кандидат на переключение
+HEAVY_EVERY=5           # каждый 5-й тик (~5 мин): 64КБ + OpenAI/ChatGPT
+# 06.12: пересчёт рейтинга кандидатов — партиями. Было: score_one на ВСЕ 13 нод разом,
+# каждая по 4 delay-пробы = 52 curl'а одновременно; каждая проба заставляет sing-box
+# самому набрать ноду и скачать страницу. На 2 ядрах load улетал до 13, MemAvailable
+# падала 44 -> 15 МБ, пинг через sing-box давал 150-750 мс (голос Discord рвался).
+SCORE_BATCH=2           # кандидатов одновременно (было: все)
+SCORE_PAUSE=1           # пауза между партиями, сек — дать sing-box отработать очередь
+SCORE_PAUSE_AVAIL=35000 # пауза только при MemAvailable ниже этого (кБ): на свободном роутере
+                        # она лишь тормозит пересчёт, а в тестах (нет /proc/meminfo) не нужна
+LOG_EVERY=5             # ИТОГ в журнал каждый 5-й тик (события пишутся всегда)
+RELEASE_AFTER=0         # >0: авто-возврат в auto через столько секунд пина (0 = держим, липко)
+# ── v4.7: сервисы и скорость ──
+PROXY_HTTP="http://127.0.0.1:9091"      # mixed-прокси sing-box (реальный трафик текущей ноды)
+SVC_TG_URL="https://telegram.org/"                      # ждём 200/30x
+SVC_DC_URL="https://discord.com/api/v9/gateway"         # ждём 200
+SVC_GPT_URL="https://chatgpt.com/"                      # ждём 200/30x (403 = выход забанен)
+SPEED_URL="https://speed.cloudflare.com/__down?bytes=500000"  # замер скорости, -m 10
+SVC_URLS="$SVC_TG_URL $SVC_DC_URL $SVC_GPT_URL https://www.youtube.com/generate_204"  # 4 пробы рейтинга
+PROBE_TIMEOUT=2         # таймаут одного curl'а probe204, сек: живая нода через :9091 отвечает
+                        # за 0.21–0.24с (замер 27.11, 10/10) — 2с это ~8x запас; было 5с
+PROBE_TIMEOUT_BOOST=5  # таймаут пробы ПОД НАГРУЗКОЙ (02.12): 2с на загруженном роутере не успевают
+OVERLOAD_MAX_TICKS=5   # столько тиков подряд «перегрузка + провал пробы» -> ноду переключаем всё же
+SVC_FAIL_TICKS=2        # тиков подряд не прошёл сервис -> деградация (антифлап)
+YT_FAIL_TICKS=2         # 05.12: столько тиков подряд должна не пройти probe204 -> деградация (антифлап;
+                        # было 1: 05.12 13 API-SWITCH за день по одному тику, каждый рвал голос Discord)
+SLOW_MBPS=2.0           # медленнее (два тяжёлых тика) -> разведка быстрейшего
+SCOUT_GAIN=13           # кандидат должен быть быстрее в SCOUT_GAIN/10 раз (x1.3)
+SPEED_FRESH=21600       # замер скорости годится для рейтинга не старше 6 ч
+SCOUT_THROTTLE=5400     # разведка не чаще раза в 90 мин (было 1800 = 30 мин: 05.12 11 API-SPEED за
+                        # день при дневной просадке 0.8–1.6 Мбит/с — каждый прыжок egress рвал голос)
+# ── v4.9 (08.12, план-этап-3): фазы по показанию, не каждый тик ──
+SCOUT_EVERY=3600        # пересчёт рейтинга/замер скорости на закреплённой ноде — только при:
+                        # (а) подтверждаемой медленности (scnt>=1), (б) замере старше SCOUT_EVERY,
+                        # (в) ручном флаге force-scout. Пропуски не наверстываем штормом.
+
+# Файлы состояния. GOVDRY=1 — «сухой» прогон на живом роутере: решения и журнал настоящие,
+# но переключений селектора и записи состояния нет (состояние — в песочнице /tmp/govdry).
+# Так новый governor проверяют против реального clash_api/busybox ДО сдачи в крон.
+ST=/tmp
+if [ -n "${GOVDRY:-}" ]; then ST=/tmp/govdry; mkdir -p "$ST"; fi
+LOCK="$ST/subhub-pool.lock"
+COOLDIR="$ST/subhub-cooldown"
+PIN="$ST/api-pin"
+LASTPICK="$ST/api-last-pick"
+TICKF="$ST/api-tick"
+SCOREDIR="$ST/api-score"   # рейтинг: "<тег>": "svc_ok delay_ms"
+SPEEDDIR="$ST/api-speed"   # замеры:  "<тег>": "Мбит/с время"
+MANF=/tmp/api-pin.man
+FORCESCOUT=/tmp/sb-governor/force-scout   # v4.9: ручной запуск scouting-фазы (touch + тик)
+
+if [ -n "$POOLTEST" ] || [ -n "$APITEST" ]; then
+  CONF=/tmp/pooltest.json; STATE=/tmp/pooltest-state; LOG=""
+fi
+
+ts() { date '+%Y-%m-%d %H:%M:%S'; }
+log() {
+  if [ -n "$POOLTEST" ] || [ -n "$APITEST" ]; then printf '%s [POOL] %s\n' "$(ts)" "$*"
+  elif [ -n "${GOVDRY:-}" ]; then printf '%s [POOL][DRY] %s\n' "$(ts)" "$*" >> "$LOG"
+  else printf '%s [POOL] %s\n' "$(ts)" "$*" >> "$LOG"; fi
+}
+
+main_pid() {  # боевой sing-box (run -c /etc/sing-box/...), а НЕ пробный инстанс (run -c /tmp/...)
+  local p
+  for p in $(pidof sing-box 2>/dev/null); do
+    tr '\000' ' ' 2>/dev/null < "/proc/$p/cmdline" | grep -q -- '-c /etc/sing-box/' && { echo "$p"; return 0; }
+  done
+  pidof sing-box 2>/dev/null | awk '{print $1}'
+}
+
+recent_log() {  # $1=секунд назад — строки logread не старше (по штампу syslog «Mon DD HH:MM:SS»)
+  logread 2>/dev/null | awk -v wt="$(date '+%d %H %M %S')" -v win="$1" '
+    BEGIN { split(wt, n, " "); now = (n[1] + 0) * 86400 + n[2] * 3600 + n[3] * 60 + n[4]
+            MON = "JanFebMarAprMayJunJulAugSepOctNovDec" }
+    { m = index(MON, $2); if (m == 0 || m % 3 != 1) next
+      split($4, tt, ":"); k = ($3 + 0) * 86400 + tt[1] * 3600 + tt[2] * 60 + tt[3]
+      age = now - k; if (age >= 0 && age < win) print }'
+}
+
+# 02.12: перегруженный роутер ВРЁТ пробам. Признак: load1 сильно выше числа ядер
+# ИЛИ совсем мало свободной памяти. Тогда ноду НЕ считаем мёртвой: governor прыгает
+# между egress'ами и рвёт закачку (02.12 21:56-22:01: три ноды подряд «деградировали»,
+# два отката, потом HOLD — пробы падали потому, что sing-box не успевал на 2 ядрах).
+# MOCK_LOAD1 / MOCK_MEM_AVAIL — подмена для тестов; на роутере их нет -> читаем /proc.
+sys_overload_check() {
+	OVERLOAD=0; OVERLOAD_INFO=""
+	local la ncpu avail
+	if [ -n "${MOCK_LOAD1:-}" ]; then la="$MOCK_LOAD1"
+	else la=$(cut -d' ' -f1 "${MOCK_LA_FILE:-/proc/loadavg}" 2>/dev/null || echo 0); fi
+	case "$la" in ''|*[!0-9.]*) la=0 ;; esac
+	if [ -n "${MOCK_MEM_AVAIL:-}" ]; then avail="$MOCK_MEM_AVAIL"
+	else avail=$(awk '/^MemAvailable:/ { print $2 }' "${MOCK_MEM_FILE:-/proc/meminfo}" 2>/dev/null || echo 999999); fi
+	case "$avail" in ''|*[!0-9]*) avail=999999 ;; esac
+	ncpu=$(grep -c '^processor' "${MOCK_CPUINFO_FILE:-/proc/cpuinfo}" 2>/dev/null || echo 1)
+	case "$ncpu" in ''|*[!0-9]*) ncpu=1 ;; esac
+	if awk -v la="$la" -v n="$ncpu" -v a="$avail" \
+		'BEGIN { print ((la > n*2) || (a < 25000)) ? 1 : 0 }' | grep -q '^1$'; then
+		OVERLOAD=1
+		OVERLOAD_INFO="load=$la (ядер $ncpu) avail=${avail}кБ"
+	fi
+}
+
+pool_now() {
+  awk '/"type": "urltest"/{f=1} f && /"outbounds": \[/{p=1;next}
+       p{if ($0 ~ /\]/) exit; gsub(/[ ",]/,""); if ($0 != "") print}' "$CONF"
+}
+
+server_of() {
+  awk -v t="\"$1\"" 'index($0, "\"tag\": " t){f=1}
+       f && /"server":/{gsub(/[ ",]/,""); sub(/^server:/,""); print; exit}' "$CONF"
+}
+
+resolve4() {
+  nslookup "$1" 94.140.14.14 2>/dev/null | awk '/^Address: /{print $2}' | grep -v ':'
+}
+
+ips_of() {  # голый IP — как есть, иначе ВСЕ A-адреса (prova ротирует пул IP за хостнеймом)
+  case "$1" in
+    *[!0-9.]*|"") resolve4 "$1" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+tag_timeouts() {  # таймаутов по всем A-IP сервера ноды за окно сигналов (PID+время отфильтрованы выше)
+  c=0
+  srv=$(server_of "$1")
+  # 27.11: ноды Xray-моста в конфиге — это socks на 127.0.0.1:1088X. Их «сервер» для всех
+  # один и тот же (localhost), и таймауты лога sing-box по нему неразличимы: одна нода с
+  # шумом уронила бы кулдауном всех мостовых. Живость мостовых меряет ТОЛЬКО clash API
+  # (api_delay_svc / api_switch_healthy — работают по тегу), счётчик лога для них = 0.
+  case "$srv" in 127.*|localhost) echo 0; return ;; esac
+  for ip in $(ips_of "$srv"); do
+    n=$(printf '%s\n' "$TIMEOUTS" | awk -v ip="$ip" '$2==ip{print $1}')
+    [ -n "$n" ] && c=$((c + n))
+  done
+  echo "$c"
+}
+
+write_pool() {  # $@ = новые теги пула; правит только массив outbounds блока urltest
+  cp "$CONF" "$CONF.poolbak"
+  awk -v items="$(for t in "$@"; do printf '"%s",' "$t"; done | sed 's/,$//')" '
+    /"type": "urltest"/{f=1}
+    f && /"outbounds": \[/ {
+      print
+      indent = substr($0, 1, index($0, "\"") - 1)
+      n = split(items, A, ",")
+      for (i = 1; i <= n; i++) print indent "  " A[i] (i < n ? "," : "")
+      print indent "],"
+      skip = 1; next
+    }
+    skip && /^[[:space:]]*\],?[[:space:]]*$/ {skip = 0; next}
+    skip {next}
+    {print}' "$CONF.poolbak" > "$CONF.new" && mv "$CONF.new" "$CONF"
+}
+
+apply_restart() {
+  if [ -z "$POOLTEST" ] && [ -z "$APITEST" ]; then /etc/init.d/sing-box restart >/dev/null 2>&1; fi
+}
+
+check_conf() { sing-box check -c "$CONF" >/dev/null 2>&1; }
+
+state_strikes() { awk -v t="$1" '$1==t{print $2}' "$STATE" 2>/dev/null; }
+state_cool()    { awk -v t="$1" '$1==t{print $3}' "$STATE" 2>/dev/null; }
+state_set() {  # tag strikes cooldown_until
+  grep -v "^$1 " "$STATE" 2>/dev/null > "$STATE.tmp"; echo "$1 $2 $3" >> "$STATE.tmp"; mv "$STATE.tmp" "$STATE"
+}
+
+count_words() { echo $1 | wc -w; }
+drop_tag() {  # $1 = список, $2 = тег
+  R=""
+  for x in $1; do [ "$x" = "$2" ] || R="$R $x"; done
+  echo "$R"
+}
+has_tag() {  # $1 = список, $2 = тег
+  case " $1 " in *" $2 "*) return 0 ;; *) return 1 ;; esac
+}
+
+# ── clash_api (19.11 v4): runtime-переключение селектора БЕЗ рестарта ──
+# официальный sing-box 1.14 (в /tmp) включает clash_api; прошивочный 1.12 — нет.
+API="http://127.0.0.1:9090"
+PROXY_GROUP="proxy"
+api_alive() { [ -z "$POOLTEST" ] && curl -s -m 3 "$API/version" >/dev/null 2>&1; }
+api_now_group() { curl -s -m 3 "$API/proxies/$1" 2>/dev/null | grep -o '"now": *"[^"]*"' | head -1 | cut -d'"' -f4; }
+api_delay_of() {  # задержка ноды по последней пробе urltest (без активного теста); пусто = нет данных
+  curl -s -m 3 "$API/proxies/$1" 2>/dev/null | grep -o '"delay":[[:space:]]*[0-9]*' | tail -1 | cut -d: -f2 | tr -d ' '
+}
+selector_has() { curl -fsS -m 3 "$API/proxies/$PROXY_GROUP" 2>/dev/null | grep -q "\"$1\""; }
+rotation_allowed() {
+  # 20.11: халявные ноды переименованы (free-parsabrg-* -> free-verified-socks-<CC>),
+  # и фильтр по старому имени перестал срабатывать — резерв мог затянуть РФ-выход
+  # в ротацию. Переводим правило на семантику:
+  #   * тег оканчивается на -RU -> выход из РФ, в ротацию не идёт
+  #   * любой free-*            -> халява в ПЛАТНУЮ ротацию не идёт
+  #     (free-auto — это резерв, он проверяется отдельно в api_probe)
+  case "$1" in
+    free-auto) return 0 ;;
+    ''|*-RU|free-*) return 1 ;;
+  esac
+}
+openai_status() {
+  curl -s -m 7 -o /dev/null -w '%{http_code}' -x http://127.0.0.1:9091 \
+    https://api.openai.com/v1/models 2>/dev/null
+}
+chatgpt_status() {
+  curl -sL -m 7 -o /dev/null -w '%{http_code}' -x http://127.0.0.1:9091 \
+    https://chatgpt.com/ 2>/dev/null
+}
+probe204() {  # 0 = тоннель РЕАЛЬНО пропускает клиентский трафик (204 через :9091, вместе с резолвом).
+  local i rc   # три запроса параллельно: любой 204 = жив (одиночный потерянный пакет не повод менять egress)
+  # 26.11 (split-режим): адрес — из списка «в тоннель» (youtube.com). www.gstatic.com с раздельной
+  # схемой идёт НАПРЯМУЮ, и проба показывала бы «здоров» при мёртвом тоннеле.
+  rc=1
+  for i in 1 2 3; do   # 27.11: три curl'а ПАРАЛЛЕЛЬНО (& + wait) вместо 3x(-m 5)+2x sleep 2 —
+    ( curl -s -o /dev/null -m "${PT:-$PROBE_TIMEOUT}" -w '%{http_code}' -x http://127.0.0.1:9091 \
+      https://www.youtube.com/generate_204 2>/dev/null ) > "$ST/probe.$$.$i" &
+  done                 # мёртвая нода теперь тормозит тик на 2с, а не на 19с; число запросов
+  wait                 # НЕ изменилось (антифрод). wait дожидает только эти 3 фоновых — других & нет.
+  for i in 1 2 3; do
+    [ -s "$ST/probe.$$.$i" ] && [ "$(cat "$ST/probe.$$.$i")" = "204" ] && rc=0
+  done
+  rm -f "$ST/probe.$$."*
+  return "$rc"
+}
+probe_heavy() {  # 0 = длинное соединение живёт: 64КБ (> «первые 16 КБ проходят, потом заморозка»)
+  local n
+  n=$(curl -s -o /dev/null -m 9 -w '%{size_download}' -x http://127.0.0.1:9091 \
+    'https://speed.cloudflare.com/__down?bytes=65536' 2>/dev/null)
+  case "$n" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$n" -ge 60000 ]
+}
+api_switch() {
+  if [ -n "${GOVDRY:-}" ]; then
+    log "DRY: переключил бы селектор $PROXY_GROUP -> $1 (не выполнено)"
+    return 0
+  fi
+  if curl -fsS -m 3 -X PUT "$API/proxies/$PROXY_GROUP" \
+      -H 'Content-Type: application/json' -d "{\"name\":\"$1\"}" -o /dev/null &&
+     [ "$(api_now_group "$PROXY_GROUP")" = "$1" ]; then
+    return 0
+  fi
+  log "API-SWITCH-FAILED: selector=$PROXY_GROUP target=$1"
+  return 1
+}
+api_probe() {  # активная delay-проба ноды (через боевую машину)
+  rotation_allowed "$1" || return 1
+  if [ "$1" = "free-auto" ]; then
+    local reserve
+    reserve=$(curl -fsS -m 3 "$API/proxies/free-auto" 2>/dev/null) || return 1
+    # резерв берём, только если в нём нет выходов из РФ:
+    #   free-parsabrg-* — гео неизвестно (строго отбрасываем);
+    #   *-RU — явный РФ, в т.ч. free-verified-socks-RU (страна в коде тега)
+    printf '%s\n' "$reserve" | grep -Eq '"(free-parsabrg-[^"]*|[^"]*-RU)"' && return 1
+  fi
+  curl -fsS -m 7 --get \
+    --data-urlencode 'timeout=5000' \
+    --data-urlencode 'url=https://www.gstatic.com/generate_204' \
+    "$API/proxies/$1/delay" 2>/dev/null |
+    grep -Eq '"delay"[[:space:]]*:[[:space:]]*[1-9][0-9]*'
+}
+api_cooling_down() {
+  local failed_at
+  case "$1" in ''|*[!a-zA-Z0-9_-]*) return 1 ;; esac
+  failed_at=$(cat "$COOLDIR/$1" 2>/dev/null) || return 1
+  case "$failed_at" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$(date +%s)" -lt "$((failed_at + API_COOLDOWN))" ]
+}
+api_mark_failed() {
+  case "$1" in ''|*[!a-zA-Z0-9_-]*) return 1 ;; esac
+  mkdir -p "$COOLDIR" &&
+    date +%s > "$COOLDIR/$1"
+}
+api_clear_failed() {
+  case "$1" in ''|*[!a-zA-Z0-9_-]*) return 1 ;; esac
+  rm -f "$COOLDIR/$1"
+}
+
+# ── v4.7: сервис-пробы, рейтинг кандидатов, скорость ──
+http_code() {  # код ответа URL через клиентский путь (:9091) — реальный трафик текущей ноды
+  curl -sL -o /dev/null -m 7 -w '%{http_code}' -x "$PROXY_HTTP" "$1" 2>/dev/null
+}
+svc_code_ok() {  # $1=имя сервиса $2=код ответа
+  case "$2" in 2*) return 0 ;; esac
+  case "$1" in tg|gpt) case "$2" in 3*) return 0 ;; esac ;; esac
+  return 1
+}
+svc_check() {  # $1 = HEAVY(1): tg/dc одним тиком, параллельно; SVC_TG/SVC_DC/SVC_GPT = коды,
+  local d="$ST/svc.$$" s c n heavy="$1"  # SVC_BAD=1 = сервис не прошёл (см. ниже пороги)
+  # ОГРАНИЧЕНИЕ АНТИФРОДА: chatgpt.com КАЖДЫЙ тик НЕ спрашиваем (долбим ботов — забанят
+  # весь выход). gpt — только на тяжёлом тике (каждый HEAVY_EVERY-й, ~раз в 5 мин);
+  # на обычном тике gpt считается непроверенным ("-"), счётчик не трогаем.
+  SVC_BAD=0
+  rm -f "$d".*
+  http_code "$SVC_TG_URL" > "$d.tg" &
+  http_code "$SVC_DC_URL" > "$d.dc" &
+  [ "$heavy" = 1 ] && http_code "$SVC_GPT_URL" > "$d.gpt" &
+  wait
+  for s in tg dc; do
+    c=$(cat "$d.$s" 2>/dev/null); rm -f "$d.$s"
+    case "$s" in tg) SVC_TG="$c" ;; dc) SVC_DC="$c" ;; esac
+    if svc_code_ok "$s" "$c"; then
+      rm -f "$ST/api-svc-fail.$s"
+    else
+      n=$(cat "$ST/api-svc-fail.$s" 2>/dev/null); case "$n" in ''|*[!0-9]*) n=0 ;; esac
+      n=$((n + 1)); echo "$n" > "$ST/api-svc-fail.$s"
+      [ "$n" -ge "$SVC_FAIL_TICKS" ] && SVC_BAD=1
+    fi
+  done
+  if [ "$heavy" = 1 ]; then
+    c=$(cat "$d.gpt" 2>/dev/null); rm -f "$d.gpt"
+    SVC_GPT="$c"
+    if [ "$c" = 403 ]; then
+      # 403 = выход забанен для ИИ — это не флап, деградация СРАЗУ (без SVC_FAIL_TICKS)
+      echo 999 > "$ST/api-svc-fail.gpt"; SVC_BAD=1
+    elif svc_code_ok gpt "$c"; then
+      rm -f "$ST/api-svc-fail.gpt"
+    else
+      n=$(cat "$ST/api-svc-fail.gpt" 2>/dev/null); case "$n" in ''|*[!0-9]*) n=0 ;; esac
+      n=$((n + 1)); echo "$n" > "$ST/api-svc-fail.gpt"
+      [ "$n" -ge "$SVC_FAIL_TICKS" ] && SVC_BAD=1
+    fi
+  fi
+}
+svc_fail_reset() { rm -f "$ST/api-svc-fail".*; }
+measure_speed() {  # $1=тег -> stdout Мбит/с (пусто = не смогли); файл $SPEEDDIR/$1: "Мбит/с время"
+  local sp mb
+  sp=$(curl -s -o /dev/null -m 10 -w '%{speed_download}' -x "$PROXY_HTTP" "$SPEED_URL" 2>/dev/null)
+  case "$sp" in ''|*[!0-9]*) return 1 ;; esac
+  mb=$(awk -v b="$sp" 'BEGIN{printf "%.1f", b * 8 / 1000000}')
+  mkdir -p "$SPEEDDIR"
+  echo "$mb $(date +%s)" > "$SPEEDDIR/$1"
+  echo "$mb"
+}
+speed_known() {  # Мбит/с из свежего (< SPEED_FRESH) замера; пусто = данных нет
+  local f="$SPEEDDIR/$1" v ts
+  [ -f "$f" ] || return 0
+  v=""; ts=""
+  read -r v ts < "$f" 2>/dev/null
+  case "$v" in ''|*[!0-9.]*) return 0 ;; esac
+  case "$ts" in ''|*[!0-9]*) return 0 ;; esac
+  [ $(( $(date +%s) - ts )) -le "$SPEED_FRESH" ] || return 0
+  echo "$v"
+}
+api_delay_svc() {  # delay-проба ноды ПО КОНКРЕТНОМУ сервису через clash API; пусто = недоступен
+  curl -fsS -m 7 --get --data-urlencode 'timeout=5000' --data-urlencode "url=$2" \
+    "$API/proxies/$1/delay" 2>/dev/null |
+    grep -o '"delay"[[:space:]]*:[[:space:]]*[0-9][0-9]*' | tail -n 1 | grep -o '[0-9][0-9]*'
+}
+score_one() {  # $1=тег: 4 delay-пробы параллельно -> "$SCOREDIR/$1": "svc_ok delay_ms(макс)"
+  local tag=$1 d="$ST/score.$$.${1}" f v ok maxd i
+  ok=0; maxd=0; i=0
+  rm -f "$d".*
+  for u in $SVC_URLS; do
+    api_delay_svc "$tag" "$u" > "$d.$i" 2>/dev/null &
+    i=$((i + 1))
+  done
+  wait
+  for f in "$d".*; do
+    [ -f "$f" ] || continue
+    v=$(cat "$f"); rm -f "$f"
+    case "$v" in ''|*[!0-9]*) continue ;; esac
+    [ "$v" -gt 0 ] || continue
+    ok=$((ok + 1)); [ "$v" -gt "$maxd" ] && maxd=$v
+  done
+  echo "$ok $maxd $(date +%s)" > "$SCOREDIR/$tag"
+}
+api_rescore() {  # $1 = исключаемый тег (или пусто): пересчёт рейтинга всех кандидатов
+  local t n=0 avail
+  mkdir -p "$SCOREDIR"
+  # 06.12: партии по SCORE_BATCH вместо «все сразу» (см. SCORE_BATCH выше)
+  for t in $POOL; do
+    [ "$t" = "$1" ] && continue
+    api_cooling_down "$t" && continue
+    score_one "$t" &
+    n=$((n + 1))
+    if [ $((n % SCORE_BATCH)) -eq 0 ]; then
+      wait
+      avail=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo 2>/dev/null)
+      case "$avail" in ''|*[!0-9]*) avail=999999 ;; esac
+      [ "$avail" -lt "$SCORE_PAUSE_AVAIL" ] && sleep "$SCORE_PAUSE"
+    fi
+  done
+  if [ "$1" != free-auto ] && selector_has free-auto && ! api_cooling_down free-auto; then
+    score_one free-auto &
+  fi
+  wait
+}
+api_ranked() {  # $1 = исключаемый тег -> пригодные (svc_ok=4, халява >=3): скорость desc, затем delay asc
+  local t sp ok maxd minok
+  for t in $POOL free-auto; do
+    [ "$t" = "$1" ] && continue
+    has_tag "$POOL" "$t" || { selector_has free-auto || continue; }  # халява — только если определена
+    api_cooling_down "$t" && continue
+    [ "$(tag_timeouts "$t")" -eq 0 ] || continue
+    ok=""; maxd=""
+    read -r ok maxd _ < "$SCOREDIR/$t" 2>/dev/null   # третий столбец = время замера (в рейтинг не идёт)
+    case "$ok" in ''|*[!0-9]*) ok=0 ;; esac
+    case "$maxd" in ''|*[!0-9]*) maxd=99999 ;; esac
+    minok=4; [ "$t" = free-auto ] && minok=3
+    [ "$ok" -ge "$minok" ] || continue
+    sp=$(speed_known "$t"); [ -n "$sp" ] || sp=0
+    printf '%s %s %s\n' "$sp" "$maxd" "$t"
+  done | sort -k1,1nr -k2,2n | awk '{print $3}'
+}
+api_switch_healthy() {  # v4.7: переключить и проверить РЕАЛЬНЫМ трафиком (yt + коды tg/dc/gpt);
+  local previous tgc dcc gpc ai  # 403 от ИИ или мёртвый трафик/сервис -> откат + кулдаун
+  previous=$(api_now_group "$PROXY_GROUP")
+  api_switch "$1" || return 1
+  if [ -n "${GOVDRY:-}" ]; then return 0; fi   # в сухом режиме селектор не менялся — проверять нечего
+  api_clear_failed "$1"
+  if ! probe204; then
+    api_mark_failed "$1"
+    log "API-VERIFY-FAIL: $1 принял переключение, но трафик не идёт (204 x3) — откат на $previous"
+    if [ -n "$previous" ] && [ "$previous" != "$1" ]; then api_switch "$previous" || return 2; fi
+    return 1
+  fi
+  local vdir="$ST/verify.$$"   # tg/dc/gpt параллельно — тяжёлый тик укладывается в ~30с
+  http_code "$SVC_TG_URL" > "$vdir.tg" &
+  http_code "$SVC_DC_URL" > "$vdir.dc" &
+  http_code "$SVC_GPT_URL" > "$vdir.gpt" &
+  wait
+  tgc=$(cat "$vdir.tg" 2>/dev/null); dcc=$(cat "$vdir.dc" 2>/dev/null); gpc=$(cat "$vdir.gpt" 2>/dev/null)
+  rm -f "$vdir".*
+  if [ "$gpc" = 403 ]; then
+    api_mark_failed "$1"
+    log "API-VERIFY-403: $1 отвечает 403 на chatgpt.com (выход забанен для ИИ) — откат на $previous"
+    if [ -n "$previous" ] && [ "$previous" != "$1" ]; then api_switch "$previous" || return 2; fi
+    return 1
+  fi
+  if ! svc_code_ok tg "$tgc" || ! svc_code_ok dc "$dcc" || ! svc_code_ok gpt "$gpc"; then
+    api_mark_failed "$1"
+    log "API-VERIFY-SVC: $1 сервисы tg=$tgc dc=$dcc gpt=$gpc — откат на $previous"
+    if [ -n "$previous" ] && [ "$previous" != "$1" ]; then api_switch "$previous" || return 2; fi
+    return 1
+  fi
+  ai=$(openai_status)
+  if [ "$ai" = 403 ]; then
+    api_mark_failed "$1"
+    log "API-VERIFY-403: $1 отвечает 403 на api.openai.com (выход забанен для ИИ) — откат на $previous"
+    if [ -n "$previous" ] && [ "$previous" != "$1" ]; then api_switch "$previous" || return 2; fi
+    return 1
+  fi
+  measure_speed "$1" >/dev/null   # замер скорости новой ноды — для рейтинга «быстрейшего»
+  svc_fail_reset   # счётчики сервисов были про старую ноду — на новой начинаем с нуля (иначе мгновенный ложный ре-фейл)
+  return 0
+}
+api_failover() {  # $1 = исключаемый тег; результат в FAILOVER_BEST (НЕ через echo: внутри есть log)
+  local t
+  FAILOVER_BEST=""
+  api_rescore "$1"   # принудительный пересчёт рейтинга (delay-проба 4 сервисов на каждого)
+  for t in $(api_ranked "$1"); do
+    if api_switch_healthy "$t"; then FAILOVER_BEST="$t"; return 0; fi
+  done
+  return 1
+}
+api_pin_clear() { rm -f "$PIN" "$PIN.cnt" "$PIN.stale" "$LASTPICK"; }
+
+# ── v4.6: один тик API-режима ─────────────────────────────────────────────────────────────
+api_tick() {
+  local cur pick prev_pick cnt why best_openai best_web since nowp
+  local csp bsp best scnt slst faster fok fms on yf
+  FAILOVER_BEST=""
+  TICK=$(( $(cat "$TICKF" 2>/dev/null || echo 0) + 1 ))
+  echo "$TICK" > "$TICKF"
+  HEAVY=0; [ $((TICK % HEAVY_EVERY)) -eq 0 ] && HEAVY=1
+  # 02.12: перегрузка (load/память) -> пробы врут, ноду НЕ трогаем. Считаем ДО проб,
+  # чтобы дать им больше времени (PROBE_TIMEOUT_BOOST).
+  sys_overload_check
+  PT=$PROBE_TIMEOUT
+  [ "$OVERLOAD" -eq 1 ] && PT=$PROBE_TIMEOUT_BOOST
+
+  # ручной пин ($MANF) — человек закрепил ноду осознанно; не трогаем
+  if [ -f "$MANF" ]; then
+    MAN=$(cat "$MANF")
+    if [ -n "$MAN" ] && [ "$SEL" != "$MAN" ]; then api_switch "$MAN" || return 1; fi
+    log "ИТОГ(API,manual) sel=$MAN — ручной пин, авто отключено (снятие: rm $MANF)"
+    return 0
+  fi
+
+  # текущий egress: закреплённая нода или выбор urltest
+  cur="$SEL"
+  [ "$cur" = "auto" ] && cur=$(api_now_group auto)
+  cnt=$(tag_timeouts "${cur:-none}")
+  why=""
+  [ "$cnt" -ge "$THRESH" ] && why="таймауты $cnt за ${WINDOW}с"
+
+  # реальная проба трафика — КАЖДЫЙ тик, до любых выходов (дыра v4.1: exit при кулдауне выбора urltest)
+  # v4.7: yt (probe204) + коды tg/dc/gpt (параллельно); сервис считаем упавшим только
+  # после SVC_FAIL_TICKS тиков подряд — один потерянный пакет не меняет egress
+  # v4.8: то же для 204-пробы (YT_FAIL_TICKS) — счётчик $ST/api-yt-fail, сброс на успехе
+  SVC_YT="-"; SVC_TG="-"; SVC_DC="-"; SVC_GPT="-"
+  if [ -z "$why" ]; then
+    if probe204; then
+      SVC_YT=204; echo 0 > "$ST/api-yt-fail"
+    else
+      SVC_YT=000
+      yf=$(cat "$ST/api-yt-fail" 2>/dev/null); case "$yf" in ''|*[!0-9]*) yf=0 ;; esac
+      yf=$((yf + 1)); echo "$yf" > "$ST/api-yt-fail"
+      if [ "$yf" -ge "$YT_FAIL_TICKS" ]; then
+        why="трафик не проходит (204 x3, $yf тика подряд)"
+      else
+        log "API-YT-WAIT: $cur 204 x3 не прошла ($yf/$YT_FAIL_TICKS) — ноду не трогаем"
+      fi
+    fi
+  fi
+  if [ -z "$why" ]; then
+    # v4.9 (08.12): под перегрузкой svc/heavy-пробы врут (sing-box не успевает),
+    # а каждый curl только добавляет нагрузку. Пропускаем их, логируем причину.
+    # probe204 уже сделана выше — это критический минимум, он остаётся всегда.
+    if [ "$OVERLOAD" -eq 1 ]; then
+      log "API-SKIP-SVC: сервисные пробы отложены — $OVERLOAD_INFO"
+    else
+      # gpt (chatgpt.com) — только на тяжёлом тике (антифрод), см. svc_check
+      svc_check "$HEAVY"
+      if [ "$SVC_BAD" -eq 1 ]; then
+        why="сервис недоступен (tg=$SVC_TG dc=$SVC_DC gpt=$SVC_GPT)"
+      fi
+    fi
+  fi
+  if [ -z "$why" ] && [ "$HEAVY" -eq 1 ]; then
+    if [ "$OVERLOAD" -eq 1 ]; then
+      log "API-SKIP-HEAVY: тяжёлые пробы (64КБ / OpenAI) отложены — $OVERLOAD_INFO"
+    else
+      if ! probe_heavy && ! probe_heavy; then
+        why="длинные соединения рвутся (64КБ x2 не прошли)"
+      else
+        OPENAI=$(openai_status)
+        CHATGPT="$SVC_GPT"   # chatgpt.com уже спрошен в svc_check этого тика — не дублируем
+        if [ "$OPENAI" = 403 ] || [ "$CHATGPT" = 403 ]; then
+          why="OpenAI=$OPENAI ChatGPT=$CHATGPT — выход $cur забанен для ИИ"
+        elif [ "$OPENAI" != 401 ]; then
+          # не 401 и не 403: ИИ-сервисы через эту ноду недоступны; перепроверяем, чтобы не менять egress
+          # из-за одного потерянного пакета
+          sleep 2
+          OPENAI2=$(openai_status)
+          if [ "$OPENAI2" != 401 ] && [ "$OPENAI2" != 403 ]; then
+            why="ИИ-сервисы недоступны (api.openai.com=$OPENAI2) через $cur"
+          fi
+        fi
+      fi
+    fi
+  fi
+  if [ -n "$why" ]; then echo 1 > "$ST/api-probe-fail"; else echo 0 > "$ST/api-probe-fail"; fi
+
+  # 02.12: под нагрузкой пробы врут (sing-box не успевает обслужить их) — считать ноду
+  # мёртвой и прыгать на другую НЕЛЬЗЯ: переключение рвёт открытые соединения (закачку).
+  # Держим ноду; если перегрузка+провал пробы повторяются OVERLOAD_MAX_TICKS тиков подряд —
+  # переключаем всё же (молчание хуже ошибки).
+  if [ -n "$why" ] && [ "$OVERLOAD" -eq 1 ]; then
+    on=$(cat "$ST/api-overload-ticks" 2>/dev/null || echo 0)
+    case "$on" in ''|*[!0-9]*) on=0 ;; esac
+    on=$(( on + 1 )); echo "$on" > "$ST/api-overload-ticks"
+    if [ "$on" -ge "$OVERLOAD_MAX_TICKS" ]; then
+      log "API-OVERLOAD: перегрузка держится ${on} тиков, проба падает ($why; $OVERLOAD_INFO) — переключаю ноду всё же"
+      echo 0 > "$ST/api-overload-ticks"
+    else
+      log "API-OVERLOAD: $cur yt=$SVC_YT tg=$SVC_TG dc=$SVC_DC gpt=$SVC_GPT ($why; $OVERLOAD_INFO — ноду не трогаем)"
+      echo 0 > "$ST/api-probe-fail"
+      return 0
+    fi
+  else
+    echo 0 > "$ST/api-overload-ticks"
+  fi
+
+  if [ -n "$why" ]; then
+    log "API-DEGRADED: $cur yt=$SVC_YT tg=$SVC_TG dc=$SVC_DC gpt=$SVC_GPT ($why)"
+    if api_failover "$cur"; then
+      api_mark_failed "$cur"
+      echo "$FAILOVER_BEST $cur $(date +%s)" > "$PIN"
+      rm -f $LASTPICK
+      fok=""; fms=""
+      read -r fok fms _ < "$SCOREDIR/$FAILOVER_BEST" 2>/dev/null
+      log "API-SWITCH: $cur деградировала ($why) -> селектор=$FAILOVER_BEST (svc ${fok:-?}/4, delay ${fms:-?} мс), avoid=$cur (без рестарта)"
+    elif [ $((TICK % LOG_EVERY)) -eq 1 ]; then
+      log "API-HOLD: $cur деградировала ($why), здоровых кандидатов нет — держим (пул/резерв не прошли пробы)"
+    fi
+    return 0
+  fi
+
+  if [ "$SEL" = auto ]; then
+    pick=$(api_now_group auto)
+    prev_pick=$(cat $LASTPICK 2>/dev/null)
+    if [ -n "$pick" ]; then
+      if [ -n "$prev_pick" ] && [ "$prev_pick" != "$pick" ] && ! api_cooling_down "$pick"; then
+        # urltest сам ушёл с prev_pick (провал пробы): закрепляем новый выбор, иначе urltest
+        # прыгнет обратно на отдохнувшую флапающую ноду — а каждый прыжок = новый egress-IP
+        if api_switch "$pick"; then
+          api_mark_failed "$prev_pick"
+          echo "$pick $prev_pick $(date +%s)" > "$PIN"
+          log "API-STICKY: urltest ушёл $prev_pick -> $pick (провал пробы) — закрепляю $pick, avoid=$prev_pick (без рестарта)"
+        fi
+      else
+        echo "$pick" > $LASTPICK
+      fi
+    fi
+  elif [ "$SEL" = free-auto ]; then
+    # сидим на халяве, пока платный пул мёртв; ожил -> возвращаемся (v4.5 RECOVER).
+    # Пробуем только на тяжёлом тике (раз в ~5 мин): каждая попытка — это переключение селектеля
+    # на кандидата и возврат, если тот не прошёл проверку трафиком.
+    if [ "$HEAVY" -eq 1 ]; then
+      if api_failover free-auto; then
+        api_mark_failed free-auto
+        echo "$FAILOVER_BEST free-auto $(date +%s)" > "$PIN"
+        log "API-RECOVER: пул ожил -> селектор=$FAILOVER_BEST (ушли с халявного резерва)"
+      elif [ $((TICK % LOG_EVERY)) -eq 0 ]; then
+        # heavy-тик (TICK % HEAVY_EVERY == 0) совпадает с LOG_EVERY=5: журнал раз в ~5 мин,
+        # без спама каждый тик. До этого ветка молчала — 26.11 22:14-22:24 в логе пусто.
+        log "API-HOLD: free-auto резерв, пул мёртв — RECOVER не удался (кандидатов нет), пробую раз в HEAVY_EVERY тиков"
+      fi
+    fi
+  elif [ -f "$PIN" ] && [ "$HEAVY" -eq 1 ] && [ "$OVERLOAD" -eq 1 ]; then
+    # 06.12: тяжёлый тик при перегрузке не делаем — рейтинг и замер скорости подождут.
+    # Перегрузку мог вызвать как раз предыдущий тяжёлый тик; второй подряд добьёт память.
+    # 08.12 (v4.9): логируем причину (нагрузка/память) — видно в diag.
+    log "API-SKIP-SCORE: тяжёлый тик отложен — причина: $OVERLOAD_INFO"
+  elif [ -f "$PIN" ] && [ "$HEAVY" -eq 1 ]; then
+    # v4.7: тяжёлый тик на закреплённой ноде — свежий рейтинг + замер скорости.
+    # v4.9 (08.12, план-этап-3): scouting только по показанию, не каждый тик.
+    # Три условия запуска scouting (api_rescore + measure_speed):
+    #   (а) scnt>=1 — нода уже хоть раз была ниже SLOW_MBPS (устойчивая деградация),
+    #   (б) замер старше SCOUT_EVERY (свежий есть — незачем тратить 52 curl'а повторно),
+    #   (в) ручной флаг FORCESCOUT — владелец потребовал переоценку.
+    # Если ни одно не выполнено — только быстрый замер текущей ноды (1 curl), без rescore.
+    scnt=$(cat "$ST/api-slow-cnt" 2>/dev/null); case "$scnt" in ''|*[!0-9]*) scnt=0 ;; esac
+    csp=$(speed_known "$cur")
+    # Определяем, нужен ли тяжёлый rescore кандидатов
+    do_rescore=0
+    rescore_reason=""
+    if [ -f "$FORCESCOUT" ]; then
+      do_rescore=1; rescore_reason="force-scout флаг"
+      rm -f "$FORCESCOUT"
+    elif [ "$scnt" -ge 1 ]; then
+      do_rescore=1; rescore_reason="деградация ${scnt} тик(ов) ниже ${SLOW_MBPS} Мбит/с"
+    elif [ -z "$csp" ]; then
+      # замера нет вовсе — нужен свежий, иначе scouting всегда слеп
+      do_rescore=1; rescore_reason="замер отсутствует"
+    else
+      # есть свежий замер: проверяем, не устарел ли он (speed_known уже отсеивает >SPEED_FRESH,
+      # здесь нужна дополнительная проверка по порогу SCOUT_EVERY для rescore'а)
+      spts=$(awk '{print $2}' "$SPEEDDIR/$cur" 2>/dev/null); case "$spts" in ''|*[!0-9]*) spts=0 ;; esac
+      if [ $((now - spts)) -ge "$SCOUT_EVERY" ]; then
+        do_rescore=1; rescore_reason="замер устарел ($((now - spts))с > SCOUT_EVERY=${SCOUT_EVERY}с)"
+      fi
+    fi
+    if [ "$do_rescore" -eq 1 ]; then
+      log "API-SCOUT-START: $cur — запускаю rescore ($rescore_reason)"
+      api_rescore "$cur"
+      csp=$(measure_speed "$cur")
+    fi
+    # csp из speed_known (выше) достаточно для сравнения с SLOW_MBPS; measure_speed
+    # вызываем только вместе с rescore, чтобы не тратить 500КБ на каждый тяжёлый тик.
+    if [ -n "$csp" ] && awk -v a="$csp" -v b="$SLOW_MBPS" 'BEGIN{exit !(a < b)}'; then
+      scnt=$((scnt + 1))
+    else
+      scnt=0
+    fi
+    echo "$scnt" > "$ST/api-slow-cnt"
+    slst=$(cat "$ST/api-scout-last" 2>/dev/null); case "$slst" in ''|*[!0-9]*) slst=0 ;; esac
+    if [ "$scnt" -ge 2 ] && [ $((now - slst)) -ge "$SCOUT_THROTTLE" ]; then
+      best=$(api_ranked "$cur" | head -n 1)
+      echo "$now" > "$ST/api-scout-last"
+      echo 0 > "$ST/api-slow-cnt"
+      if [ -n "$best" ] && api_switch_healthy "$best"; then
+        bsp=$(speed_known "$best")
+        faster=$(awk -v a="$bsp" -v c="$csp" -v g="$SCOUT_GAIN" 'BEGIN{printf "%d", (a * 10 >= c * g)}')
+        if [ "$faster" = 1 ]; then
+          echo "$best $cur $(date +%s)" > "$PIN"; rm -f $LASTPICK
+          log "API-SPEED: текущая ${csp:-?} Мбит/с -> кандидат $best ${bsp:-?} Мбит/с -> остаёмся на $best (без рестарта)"
+        else
+          api_switch "$cur"
+          log "API-SPEED: текущая ${csp:-?} Мбит/с -> кандидат $best ${bsp:-?} Мбит/с -> вернулись на $cur"
+        fi
+      fi
+    fi
+  elif [ "$RELEASE_AFTER" -gt 0 ] && [ -f "$PIN" ]; then
+    # (по умолчанию выключено: возврат в auto = лишний прыжок egress)
+    read -r _ _ since < "$PIN"
+    case "$since" in ''|*[!0-9]*) since=0 ;; esac
+    if [ $(( $(date +%s) - since )) -ge "$RELEASE_AFTER" ] && api_probe "$(api_now_group auto)"; then
+      api_clear_failed "$(api_now_group auto)"
+      if api_switch_healthy auto; then
+        api_pin_clear
+        log "API-RELEASE: пин держится $RELEASE_AFTER с, выбор urltest здоров -> селектор=auto"
+      fi
+    fi
+  fi
+
+  if [ $((TICK % LOG_EVERY)) -eq 0 ]; then
+    log "ИТОГ(API) sel=$(api_now_group "$PROXY_GROUP") urltest=$(api_now_group auto) pool=[$POOL] to${WINDOW}s:$(printf '%s' "$TIMEOUTS" | awk '{printf " %s(%s)", $2, $1}') doh-err=$H2ERR heavy=$HEAVY"
+  fi
+  return 0
+}
+api_egress() {  # фактическая нода выхода
+  local s
+  s=$(api_now_group "$PROXY_GROUP")
+  [ "$s" = auto ] && s=$(api_now_group auto)
+  [ "$s" = free-auto ] && s="free-auto($(api_now_group free-auto))"
+  echo "$s"
+}
+
+# ── сигналы: только текущий PID и только последние WINDOW секунд ──
+PID=$(main_pid)
+L=$(recent_log "$WINDOW")
+# Фильтр по PID без имени процесса: procd на Jeton пишет syslog-тег «sh[<PID>]»
+# (01.12: фильтр «sing-box[<PID>]» не матчил ни одной строки — сигнал жизни нод был
+# глух, 26 dial-таймаутов до активной SE за вечер не видел ни один ИТОГ).
+TIMEOUTS=$(printf '%s\n' "$L" | grep "\[$PID\]" | grep 'i/o timeout' | grep -o 'dial tcp [0-9.]*' | awk '{print $3}' | sort | uniq -c)
+H2ERR=$(printf '%s\n' "$L" | grep "sing-box\[$PID\]" | grep -c 'process DNS packet')
+CONFIG_POOL=" $(pool_now | tr '\n' ' ')"
+POOL=""
+for t in $CONFIG_POOL; do
+  rotation_allowed "$t" && POOL="$POOL $t"
+done
+now=$(date +%s)
+
+if [ -z "$(echo $POOL | tr -d ' ')" ]; then
+  log "CRIT: пул не распознан — выхожу без изменений"; exit 1
+fi
+
+# --- channel-guard (инцидент 11.10): при отвале аплинка таймауты валятся на нодах,
+# и они невиновны — переключения/демоты пропускаем.
+GW=$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')
+[ -z "$GW" ] && GW=192.168.0.1
+GP=$(ping -c 3 -W 1 $GW 2>/dev/null)
+GLOSS=$(printf '%s\n' "$GP" | sed -n 's/.*received, \([0-9]*\)% packet loss.*/\1/p')
+GAVG=$(printf '%s\n' "$GP" | sed -n 's/.*= [0-9.]*\/\([0-9.]*\)\/.*/\1/p')
+if [ -z "$GLOSS" ]; then GLOSS=100; fi
+if [ -z "$GAVG" ]; then GAVG=9999; fi
+CHANNEL_BAD=0
+if [ "$GLOSS" -gt 0 ] || [ "$(printf '%.0f' "$GAVG" 2>/dev/null || echo 9999)" -gt 100 ]; then
+  CHANNEL_BAD=1
+fi
+
+# --- 0.9 API-режим (v4): приоритетнее демотов. Состав пула НЕ трогаем (мёртвый
+# член безвреден — urltest его не выберет), рестартов НЕТ, сессии НЕ рвутся.
+if api_alive && [ "$CHANNEL_BAD" -eq 0 ]; then
+  # один тик в один момент: крон каждую минуту + возможный ручной/ватчдог-вызов
+  if ! mkdir "$LOCK" 2>/dev/null; then
+    lts=$(cat "$LOCK/ts" 2>/dev/null)
+    case "$lts" in ''|*[!0-9]*) lts=0 ;; esac
+    if [ $((now - lts)) -lt 180 ]; then exit 0; fi   # другой тик ещё работает — не мешаем
+    rm -rf "$LOCK"; mkdir "$LOCK"
+  fi
+  echo "$now" > "$LOCK/ts"
+  trap 'rm -rf "$LOCK"' EXIT
+  SEL=$(api_now_group "$PROXY_GROUP")
+  if [ -z "$SEL" ]; then
+    log "CRIT(API): селектор $PROXY_GROUP не читается — ухожу в legacy-путь"
+  else
+    api_tick
+    exit 0
+  fi
+fi
+
+# --- legacy-путь (clash_api недоступен: 1.12 после ребута / API упал): демоты+рестарты
+
+# 27.11: sub-rotate.sh (ротация ключей) держит этот же лок на время транзакции; во время его
+# рестарта sing-box clash_api кратко недоступен — legacy-путь НЕ должен в этот момент
+# переписывать конфиг и рестартовать. Чужой лок узнаём по файлу owner; свой (API-ветка) не мешает.
+if [ -f "$LOCK/owner" ] && [ "$(cat "$LOCK/owner" 2>/dev/null)" = "sub-rotate" ]; then
+  rts=$(cat "$LOCK/ts" 2>/dev/null)
+  case "$rts" in ''|*[!0-9]*) rts=0 ;; esac
+  if [ $((now - rts)) -lt 180 ]; then exit 0; fi
+fi
+
+# --- 1. классификация нод по таймаутам (urltest пробует каждую ноду пула)
+HARD=""    # мёртвые: демотим ВСЕГДА
+SOFT=""    # флапперы: демотим, если пул не пострадает
+for tag in $POOL; do
+  cnt=$(tag_timeouts "$tag")
+  if [ "$cnt" -ge "$THRESH_HARD" ]; then
+    HARD="$HARD $tag"
+  elif [ "$cnt" -ge "$THRESH" ]; then
+    SOFT="$SOFT $tag"
+  fi
+done
+[ -n "$EMERGTEST" ] && HARD="$POOL"
+
+if [ "$CHANNEL_BAD" -eq 1 ] && [ -n "$HARD" ]; then
+  log "CHANNEL degraded — демот пропущен"
+  HARD=""; SOFT=""
+fi
+
+# --- 2. собираем новый состав (одна запись, максимум один рестарт за тик)
+NEW="$POOL"
+REMOVED=""
+for t in $HARD; do
+  NEW=$(drop_tag "$NEW" "$t"); REMOVED="$REMOVED $t"
+done
+KEPT_SOFT=""
+for t in $SOFT; do
+  if [ "$(count_words "$NEW")" -gt "$MIN_MEMBERS" ]; then
+    NEW=$(drop_tag "$NEW" "$t"); REMOVED="$REMOVED $t"
+  else
+    KEPT_SOFT="$KEPT_SOFT $t"
+  fi
+done
+
+# --- 2.5 GUARD last-alive (инцидент 18.11, «спираль №3»): если после демотов в пуле
+# останутся только аварийные ноды (или пусто) — флапающая живая нода лучше мёртвой,
+# демот откатываем. urltest сам держится за живую (проба 30s), ожила — вернётся сама.
+# Иначе: демот единственной живой -> [BY] -> BY мертва -> «сеть мертва» до ручного фикса.
+if [ -z "$EMERGTEST" ] && [ -n "$REMOVED" ]; then
+  OTHERS="$NEW"
+  [ -n "$EMERG_NODE" ] && OTHERS=$(drop_tag "$OTHERS" "$EMERG_NODE")
+  if [ -z "$(echo $OTHERS | tr -d ' ')" ]; then
+    log "GUARD last-alive: демот[$REMOVED ] откат — кроме аварийной ноды в пуле никого не останется"
+    NEW="$POOL"; REMOVED=""; KEPT_SOFT=""
+  fi
+fi
+
+# --- 3. аварийная нода: если членов пула меньше минимума — добираем EMERG_NODE
+EMERG_ADDED=0
+EMERG_STATE=$(state_strikes "EMERG")
+if [ "$(count_words "$NEW")" -lt "$MIN_MEMBERS" ]; then
+  if ! has_tag "$NEW" "$EMERG_NODE"; then
+    if [ -n "$(server_of "$EMERG_NODE")" ] && [ "$(tag_timeouts "$EMERG_NODE")" -lt "$THRESH" ]; then
+      NEW="$NEW $EMERG_NODE"
+      EMERG_ADDED=1
+      state_set "EMERG" 1 "$now"
+      log "EMERGENCY: в пуле меньше $MIN_MEMBERS — добавлена аварийная нода"
+    else
+      log "CRIT: аварийная нода недоступна — пул остаётся коротким"
+    fi
+  fi
+fi
+
+# --- 4. ре-промоушен: только свой демот, истёкший кулдаун, ноль таймаутов в окне
+ALLVLESS=$(awk '/"type": "vless"/{w=1;next} w && /"tag":/{gsub(/[ ",]/,""); sub(/^tag:/,""); print; w=0}' "$CONF")
+PROM=""
+if [ -z "$EMERGTEST" ]; then
+  for t in $ALLVLESS; do
+    rotation_allowed "$t" || continue
+    has_tag "$NEW" "$t" && continue
+    cool=$(state_cool "$t"); [ -z "$cool" ] && continue
+    [ "$now" -ge "$cool" ] || continue
+    [ "$(tag_timeouts "$t")" -ge "$THRESH" ] && continue
+    PROM="$PROM $t"
+  done
+fi
+NEW="$NEW$PROM"
+
+# --- 5. аварийная нода уходит, когда живых членов снова хватает.
+# ВАЖНО: только если она была внесена ИМЕННО как аварийная (флаг EMERG в state).
+# Раньше BY выбрасывалась из пула, даже если была обычным участником.
+if [ "$EMERG_ADDED" -eq 1 ] || [ "$EMERG_STATE" = "1" ]; then
+  if has_tag "$NEW" "$EMERG_NODE"; then
+    OTHERS=$(drop_tag "$NEW" "$EMERG_NODE")
+    if [ "$(count_words "$OTHERS")" -ge "$MIN_MEMBERS" ]; then
+      NEW="$OTHERS"
+      state_set "EMERG" 0 0
+      log "EMERGENCY-OVER: живых нод достаточно — аварийная нода убрана"
+    fi
+  fi
+fi
+
+# --- 6. запись состава (один раз) + рестарт
+if [ "$(echo $POOL | tr -d ' ')" != "$(echo $NEW | tr -d ' ')" ]; then
+  if write_pool $NEW && check_conf; then
+    for t in $REMOVED; do
+      s=$(( $(state_strikes "$t") + 1 ))
+      c=$BASECOOL; i=1
+      while [ "$i" -lt "$s" ] && [ "$c" -lt "$MAXCOOL" ]; do c=$((c * 2)); i=$((i + 1)); done
+      [ "$c" -gt "$MAXCOOL" ] && c=$MAXCOOL
+      state_set "$t" "$s" $((now + c))
+    done
+    for t in $PROM; do state_set "$t" "$(state_strikes "$t")" 9999999999; done
+    apply_restart
+    log "POOL-> [$NEW ] removed:[$REMOVED ] promoted:[$PROM ] (рестарт sing-box рвёт открытые сессии)"
+  else
+    cp "$CONF.poolbak" "$CONF" 2>/dev/null
+    log "CHECK FAIL при смене состава пула — откатил конфиг"
+  fi
+else
+  log "OK pool=[$NEW ] (без изменений)"
+fi
+
+ALIVE=0; FLAP=0; DEAD=0
+for tag in $NEW; do
+  cnt=$(tag_timeouts "$tag")
+  if [ "$cnt" -ge "$THRESH_HARD" ]; then DEAD=$((DEAD + 1))
+  elif [ "$cnt" -ge "$THRESH" ]; then FLAP=$((FLAP + 1))
+  else ALIVE=$((ALIVE + 1)); fi
+done
+log "ИТОГ pool=[$NEW ] alive=$ALIVE flap=$FLAP dead=$DEAD kept_flap=[$KEPT_SOFT ] timeouts:$(printf '%s' "$TIMEOUTS" | awk '{printf " %s(%s)", $2, $1}')"
+exit 0

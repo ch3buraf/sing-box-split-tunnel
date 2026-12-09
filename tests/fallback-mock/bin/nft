@@ -1,0 +1,76 @@
+#!/bin/sh
+# мок nft для тестов sb-fallback: множество с таймаутами в текстовом файле,
+# правила цепочки в другом файле. Состояние: $SBFALL_NFT_STATE / $SBFALL_NFT_RULES.
+# Формат стейта: строки "IP timeout_secs added_epoch".
+STATE="${SBFALL_NFT_STATE:-/tmp/sbfallback-test/nft-state.txt}"
+RULES="${SBFALL_NFT_RULES:-/tmp/sbfallback-test/nft-rules.txt}"
+[ -f "$STATE" ] || : > "$STATE"
+[ -f "$RULES" ] || : > "$RULES"
+
+elem_ip()      { printf '%s' "$1" | tr -d '{}' | awk '{ print $1 }'; }
+elem_timeout() { printf '%s' "$1" | awk '{ for (i=1;i<=NF;i++) if ($i=="timeout") { gsub(/s/,"",$(i+1)); print $(i+1) } }'; }
+
+case "$1" in
+	list)
+		case "$2" in
+			table) exit 0 ;;
+			chain) cat "$RULES"; exit 0 ;;
+			set)
+				echo "table ip vpnredir {"
+				echo "	set $5 {"
+				echo "		type ipv4_addr"
+				echo "		flags timeout"
+				first=1
+				t=$(date +%s)
+				while read -r ip to ep; do
+					[ -n "$ip" ] || continue
+					rem=$(( ep + to - t ))
+					[ "$rem" -gt 0 ] || continue
+					if [ "$first" = "1" ]; then
+						printf '		elements = { %s timeout %ss expires %ss990ms' "$ip" "$to" "$rem"
+						first=0
+					else
+						printf ', %s timeout %ss expires %ss990ms' "$ip" "$to" "$rem"
+					fi
+				done < "$STATE"
+				[ "$first" = "0" ] && echo " }"
+				echo "	}"
+				echo "}"
+				exit 0 ;;
+			*) exit 1 ;;
+		esac ;;
+	add)
+		case "$2" in
+			set) exit 0 ;;
+			element)
+				[ "${SBFALL_NFT_FAIL:-0}" = "1" ] && exit 1   # имитация неудачи nft add element
+				ip=$(elem_ip "$6")
+				to=$(elem_timeout "$6")
+				grep -v "^$ip " "$STATE" > "$STATE.tmp" 2>/dev/null
+				echo "$ip $to $(date +%s)" > "$STATE"
+				cat "$STATE.tmp" >> "$STATE"
+				rm -f "$STATE.tmp"
+				exit 0 ;;
+			*) exit 1 ;;
+		esac ;;
+	insert)
+		# nft insert rule ip T CHAIN <правило...>
+		shift 5
+		echo "$*" >> "$RULES"
+		exit 0 ;;
+	get)
+		ip=$(elem_ip "$6")
+		grep -q "^$ip " "$STATE" && exit 0
+		exit 1 ;;
+	delete)
+		ip=$(elem_ip "$6")
+		grep -v "^$ip " "$STATE" > "$STATE.tmp" 2>/dev/null
+		mv "$STATE.tmp" "$STATE"
+		exit 0 ;;
+	flush)
+		: > "$STATE"
+		exit 0 ;;
+	*)
+		echo "mock nft: unknown cmd: $*" >&2
+		exit 2 ;;
+esac

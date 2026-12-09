@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# mock curl: 
+#  wire-format DoH (url содержит ?dns=): отвечает 200 + тело 51 байт в файл из -o;
+#    $SBT/wire-dead ("ALL" или IP по строкам) -> rc 7 (умершие wire-серверы)
+#  JSON-DoH (url содержит name=): как раньше; $SBT/dohcand-dead -> rc 7
+SBT="${DNSPOOL_TEST_DIR:-/tmp/dnspool-test}"
+echo "$*" >> "$SBT/curl.calls"
+url=""
+for a in "$@"; do case "$a" in https://*) url="$a" ;; esac; done
+ip="${url#https://}"; ip="${ip%%/*}"
+case "$url" in *"dns="*)
+  if [ -f "$SBT/wire-dead" ]; then
+    grep -qx "ALL" "$SBT/wire-dead" 2>/dev/null && exit 7
+    grep -qx "$ip"   "$SBT/wire-dead" 2>/dev/null && exit 7
+  fi
+  out=""; prev=""
+  for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+  if [ -n "$out" ]; then
+    head -c 51 /dev/zero | tr '\0' 'A' > "$out"
+  else
+    printf '%s' "$(head -c 51 /dev/zero | tr '\0' 'A')"
+  fi
+  printf '200'
+  exit 0 ;;
+esac
+if [ -f "$SBT/dohcand-dead" ]; then
+  grep -qx "ALL" "$SBT/dohcand-dead" 2>/dev/null && exit 7
+  grep -qx "$ip" "$SBT/dohcand-dead" 2>/dev/null && exit 7
+fi
+echo '{"Status":0,"Answer":[{"name":"github.com","type":1,"TTL":60,"data":"140.82.121.4"}]}'
+exit 0

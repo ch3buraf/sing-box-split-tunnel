@@ -1,0 +1,9 @@
+#!/bin/sh
+# мок netstat: порт слушается, пока жив мок tpws (маркер-файл).
+STATE="${ZAPRET_MOCK_STATE:-/tmp/zapret-test}"
+PORT="${ZAPRET_PORT:-10900}"
+if [ -f "$STATE/tpws.running" ]; then
+	printf 'tcp        0      0 127.0.0.1:%s  0.0.0.0:* LISTEN\n' "$PORT"
+	printf 'tcp        0      0 0.0.0.0:%s  0.0.0.0:* LISTEN\n' "$PORT"
+fi
+exit 0

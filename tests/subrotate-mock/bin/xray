@@ -1,0 +1,9 @@
+#!/bin/sh
+# Mock xray: "run -test -c <file>" fails when $MOCK_T/xr_test_fail exists.
+# Like the real Xray 26.x it refuses a config whose name has no known extension
+# (live test 27.11: "Failed to get format of .../xb.new").
+[ "$1" = run ] && [ "$2" = -test ] || exit 2
+echo "xtest $4" >> "${MOCK_T:?}/checks"
+case "$4" in *.json) ;; *) echo "Failed to start: core: Failed to get format of $4"; exit 23 ;; esac
+[ -f "$MOCK_T/xr_test_fail" ] && { echo "Failed to start: mock"; exit 23; }
+exit 0

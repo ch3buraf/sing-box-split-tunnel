@@ -1,0 +1,1008 @@
+#!/bin/sh
+# /opt/etc/sb-learn — самообучаемый роутинг: роутер сам учит, что пускать в тоннель (27.11.2026):
+# TCP — домены (rule-set learned-tunnel, route + DNS), UDP — сети /24 (rule-set learned-tunnel-ip, route).
+# Проект и обоснование: design/DESIGN-2026-11-27-learned-routing.md (инцидент GitHub 27.11).
+#
+# Класс, который не ловит sb-fallback: соединение НАПРЯМУЮ открывается, а данные встают
+# (замедление ТСПУ: ClientHello ушёл — ответа нет, или «замерло на ~16 КБ»). Ошибки набора
+# в логе sing-box при этом нет. Сигнал берём из clash API /connections.
+#
+#   sb-learn tick      крон раз в минуту: POLLS опросов /connections через POLL_STEP с,
+#                      детектор зависаний -> кандидаты -> A/B-проверка -> учёба; перепроверка выученного
+#   sb-learn status    выученное и кандидаты
+#   sb-learn forget <домен>   убрать вручную
+#   sb-learn ab <хост>        ручная A/B-проверка (напрямую / через текущую ноду), ничего не учит
+#   sb-learn forget-udp <сеть/24>  убрать UDP-сеть вручную
+#
+# Режим: файл $MODE_FILE = plan | apply (нет файла = plan). plan — только журнал решений
+# («[LEARN] PLAN выучил бы ...»), список и sing-box не трогаются.
+#
+# Решения — ТОЛЬКО по реальному трафику клиентов (27.11, после GitHub / gnode / gq / udio / soundstreamcapture):
+# синтетическая проба «корня сайта» врёт — корень отдаёт мелкий 404, DNS раздаёт другой IP из пула, реальный
+# ресурс (поток, API, картинки) живёт по другому пути. Поэтому:
+#  1) сигнал: >= STALL_HITS разных зависших ПРЯМЫХ соединений к домену (eTLD+1) за CAND_WINDOW
+#     (классы DIAL / HS / FREEZE по настоящему возрасту из поля start, см. параметры) — и только от хостов,
+#     к которым за то же окно напрямую не прошло НИ ОДНОГО нормального соединения (иначе это простой, не блокировка);
+#  2) исключения: .ru/.su/.рф, IP вместо имени, домены нод, user-direct, уже в работе;
+#  3) общие guard'ы (не про домен): канал напрямую жив (ya.ru) И тоннель жив (clash delay через proxy) —
+#     иначе лежит всё, а не сайт; без них не учим и не выносим отрицательных вердиктов;
+#  4) сразу ИСПЫТАНИЕ: домен -> learned-tunnel (горячо, без рестарта) на T_PROB;
+#  5) подтверждение тем же реальным трафиком: соединение к домену через тоннель пошло (>= OK_BYTES или растёт)
+#     -> выучен; через тоннель тоже висит -> откат + NEG_TTL; трафика не было -> откат + 1 ч;
+#  6) забывание тоже по трафику: по лестнице LADDER домен на T_TRIAL уходит из списка (ПРОБА НАПРЯМУЮ):
+#     снова висит -> сразу обратно, ступень выше; напрямую пошло (TRIAL_OK соединений) -> забыт.
+# ОБРАТНАЯ сторона (28.11) — та же машина: через тоннель домен висит при живом тоннеле, к хосту через тоннель
+#  ничего нормально не идёт -> испытание в learned-direct (route раньше правил тоннеля, DNS напрямую) ->
+#  напрямую пошло -> выучен «напрямую»; напрямую тоже висит -> откат. Для российских сервисов на .com с блоком
+#  зарубежных IP. ТОЛЬКО для соединений, ушедших в тоннель по правилу зон tunnel-default (не по спискам блокировок
+#  и не по выбору владельца), и только по DIAL/HS (28.11: ложный FREEZE увёл telegram.org напрямую на 4 мин).
+# 29.11 (вечерний шторм нод, 26 переключений) — три дополнительных предохранителя обратной стороны:
+#  (1) защищён и РОДИТЕЛЬ защищённого домена: в user-tunnel может быть только gemini.google.com, а учили
+#      google.com целиком — суффикс в learned-direct стоит в route РАНЬШЕ списков тоннеля и накрыл бы
+#      поддомен владельца; список недоступен -> домен защищён (guard закрыт);
+#  (2) признак «широкая зона» не засчитывается, если в правиле упомянуты и списки (user-tunnel/ru-blocked/
+#      up-*/itdog): слитое правило красит td ВСЕ соединения тоннеля;
+#  (3) пауза GOV_PAUSE после API-SWITCH governor'а: нода деградирует -> «в тоннеле висит всё», это не
+#      сигнал про домен (29.11: google/microsoft/googleapis ушли «напрямую» в окно шторма);
+#  (4) «напрямую» выучивается только при >= REV_MIN_CONNS здоровых соединениях (1 соединение — не доказательство).
+# ДЕТЕКТОР БАНОВ (этап 0, 05.12.2026): хост ушёл в тоннель по широкому правилу зон tunnel-default, и
+# через тоннель пришёл ОТКАЗ (403/451, крошечный ответ, редирект на чужой домен), а напрямую тот же
+# URL отдаёт нормальный ответ -> хост переводится в «напрямую» через СУЩЕСТВУЮЩУЮ машину испытания
+# learned-direct (тот же probation -> подтверждение реальным трафиком -> выучен), со всеми
+# предохранителями обратной стороны. ВХОД ДЛЯ ПРОБЫ «через тоннель» ВЫБРАН ПО ПРАВИЛУ 37: forced-in
+# (:7879) — redirect-вход (работает только через nft REDIRECT, из шелла неприменим); mx-in (:9091, mixed,
+# HTTP-прокси) подчиняется раздельному роутингу, но мы ПРОБИМ ТОЛЬКО хосты, которые клиент уже увёл в
+# тоннель по широкому правилу tunnel-default, — для них решение роутинга то же (proxy), т.е. проба идёт
+# через ноду. Прямая проба — curl --interface <WAN> (правило 5: bind на WAN, иначе пакет уйдёт в tun10).
+# Ответ «бан» смотрим самим запросом (код, размер, редирект), а не по счётчикам.
+# МАСКИ ЗОН (28.11): >= MASK_MIN выученных доменов одной зоны в одну сторону и ни одного в обратную -> вся
+#  зона (.зона) в тот же список; домен зоны с противоположным решением -> маска снимается. RU-зоны и зоны,
+#  уже заданные владельцем в user-tunnel, масками не трогаем.
+# Ручная диагностика: sb-learn ab <хост> (синтетическая A/B — только для человека, решений не принимает).
+# Состояние (флеш): $STATE, строка: домен|с_какого_момента|probation/learned/trial|до_когда|ступень|хост
+
+POLLS="${POLLS:-6}"                 # опросов за тик (6 x 9 с: зависшее рукопожатие живёт ~5–20 с — ловим с одного опроса)
+POLL_STEP="${POLL_STEP:-9}"         # пауза между опросами, с
+OBS_STEP="${OBS_STEP:-5}"           # непрерывный пассивный сбор; активные пробы отдельно
+EVAL_STEP="${EVAL_STEP:-30}"         # решения только при наличии наблюдений
+ACTIVE_STEP="${ACTIVE_STEP:-600}"   # необязательный детектор банов (по умолчанию выключен)
+GUARD_TTL="${GUARD_TTL:-60}"         # не проверять общий канал чаще раза в минуту
+SNAP_MAX="${SNAP_MAX:-524288}"       # ограничение снимка и временной памяти
+# Три класса блокировки на нашем канале (замер 27.11, curl напрямую с bind на WAN):
+#  DIAL   SYN не проходит (gnode.cloud/216.198.79.1: conn=0): upload=0, download=0, набор висит;
+#  HS     рукопожатие висит (GitHub вечером): ClientHello ушёл (upload>0), ответа нет (download≈0);
+#  FREEZE «заморозка на 16 КБ» (www.gq.com: TLS ок, тело встало ровно на 16366 Б): download в окне
+#         FREEZE_LO..FREEZE_HI и не растёт между опросами.
+# Возраст — НАСТОЯЩИЙ, из поля start API (а не «видел дважды»): браузер бросает зависшее
+# соединение за секунды, второго опроса оно не доживает (так терялся GitHub).
+DIAL_AGE="${DIAL_AGE:-3}"           # набор напрямую дольше — завис (обычно < 1 с)
+HS_AGE="${HS_AGE:-4}"               # рукопожатие дольше без ответа — зависло
+HS_BYTES="${HS_BYTES:-1}"           # HS = ответа НЕТ ВООБЩЕ (0 байт). 28.11: «< 1 КБ» ловил живые мелкие ответы
+                                    # (connectivitycheck 204, long-poll, TLS-резумпция) -> google.com ложно ушёл «напрямую»
+FREEZE_AGE="${FREEZE_AGE:-8}"
+FREEZE_LO="${FREEZE_LO:-15500}"   # «заморозка ТСПУ» ~16,4 КБ (www.gq.com: 16366); шире — ловит докачанные
+FREEZE_HI="${FREEZE_HI:-17500}"   # картинки 12–24 КБ с простаивающим keep-alive (yt3.ggpht.com, 28.11)
+STALL_HITS="${STALL_HITS:-2}"       # зависших соединений к домену -> кандидат (дальше обязательна A/B)
+CAND_WINDOW="${CAND_WINDOW:-1800}"     # тик раз в 10 мин: сохраняем минимум 3 наблюдения между редкими запусками
+T_PROB="${T_PROB:-600}"             # испытание в тоннеле, с
+T_TRIAL="${T_TRIAL:-1800}"          # проба напрямую при забывании, с (продлевается, пока нет трафика — до 7 сут)
+OK_BYTES="${OK_BYTES:-24000}"       # «соединение пошло»: получено больше окна заморозки (или растёт)
+TRIAL_OK="${TRIAL_OK:-3}"           # здоровых прямых соединений за пробу -> забыт
+MAX_LEARNED="${MAX_LEARNED:-300}"
+NEG_TTL="${NEG_TTL:-21600}"         # откат «через тоннель тоже висит» -> домен не трогаем столько, с
+REV_MIN_CONNS="${REV_MIN_CONNS:-2}" # 29.11: «напрямую» — минимум здоровых соединений за испытание (1 мало)
+GOV_PAUSE="${GOV_PAUSE:-1200}"      # 29.11: после API-SWITCH governor'а «напрямую» не учим столько, с
+GOOD_BYTES="${GOOD_BYTES:-65536}"   # только для ручной ab
+PROBE_MAX="${PROBE_MAX:-8}"         # таймаут пробы (ab, guard тоннеля), с
+SLOW_S="${SLOW_S:-6}"
+LADDER="${LADDER:-86400 259200 604800 1209600}"  # через сколько пробовать напрямую: 1 -> 3 -> 7 -> 14 сут
+PROBE_WINDOW="${PROBE_WINDOW:-600}" # окно для once-сообщений
+MASK_MIN="${MASK_MIN:-5}"           # выученных доменов одной зоны -> маска зоны
+MASK_SKIP="${MASK_SKIP:- ru su xn--p1ai by kz ua }"   # зоны, которые масками не трогаем
+API="${API:-http://127.0.0.1:9090}"
+TUN_SELECTOR="${TUN_SELECTOR:-proxy}"   # проба «через тоннель» = clash API delay через этот селектор
+CHECK_URL="${CHECK_URL:-http://ya.ru/}"
+TUN_CHECK="${TUN_CHECK:-https://www.gstatic.com/generate_204}"
+# --- детектор банов (этап 0, 05.12.2026) ---
+BAN_ENABLE="${BAN_ENABLE:-0}"              # 0 = детектор выключен (06.12: залит выключенным, включать после подбора порогов; BAN_ENABLE=1 в окружении включает)
+BAN_CODES="${BAN_CODES:-403 451}"          # коды ответа, которые считаем баном
+BAN_TUNNEL_MAX="${BAN_TUNNEL_MAX:-2048}"  # «крошечный» ответ через тоннель, Б (бан-подобный)
+BAN_DIRECT_MIN="${BAN_DIRECT_MIN:-20000}"  # минимальный НОРМАЛЬНЫЙ ответ напрямую, Б
+BAN_OBS_MAX="${BAN_OBS_MAX:-65536}"        # наблюдаемый ответ через тоннель, больше -> не кандидат, Б
+BAN_MAX_PROBES="${BAN_MAX_PROBES:-6}"      # проб за тик (батч <= 6; правило 11)
+BAN_PROBE_MAX="${BAN_PROBE_MAX:-5}"        # таймаут пробы, с
+BAN_NEG_TTL="${BAN_NEG_TTL:-21600}"        # карантин после проверки хоста, с
+BAN_WINDOW="${BAN_WINDOW:-1800}"           # тик раз в 10 мин: несколько голосов могут прийти в разных тиках
+BAN_MEM_MIN="${BAN_MEM_MIN:-35000}"        # свободная память роутера, кБ (правила 11 и 35)
+BAN_TUNNEL_PROXY="${BAN_TUNNEL_PROXY:-http://127.0.0.1:9091}"  # вход для пробы «через тоннель»
+TAG="[LEARN]"
+# --- UDP (голос/стримы Discord, звонки, игры). При auto_route+strict_route ВЕСЬ UDP из LAN идёт в tun10,
+# дальше sing-box решает по правилам; незнакомый адрес -> final direct. Поэтому UDP виден в том же
+# /connections (network=udp, chains=[direct] или [<нода>, proxy]) — conntrack не различает пути (ответный
+# адрес всегда tun), он не годится. Мёртвый прямой поток: клиент LAN, порт >= U_MIN_PORT, живёт >= U_AGE с,
+# отправил >= U_MIN_UP байт, получил <= 10% и <= U_MAX_DL. >= U_HITS таких к одной /24 -> /24 в rule-set
+# learned-tunnel-ip (только route: там ip_cidr разрешён) на испытание U_PROBATION; ожил через тоннель
+# (поток через proxy: получено >= U_OK_DL и >= 20% отправленного) -> выучена; через тоннель тоже мёртв
+# или трафика не было -> откат + UNEG. Активной A/B для UDP нет (чужой протокол нечем пробовать) —
+# проверка по живому трафику. Инцидент 27.11: стримы Discord (ошибка 2007) на 104.29.136.189 / .142.124 —
+# напрямую 111 пакетов туда / 5 обратно, вне статических подсетей.
+# Защита от мусора (27.11 в /connections десятки мёртвых UDP-«потоков» на случайные адреса, порты 21/23/53/554/811,
+# от одного устройства и с адреса tun самого роутера): только источники LAN, порт >= 1024, источник с
+# >= U_SCAN мёртвыми /24 за окно — сканер, игнорируется на час.
+U_MIN_PORT="${U_MIN_PORT:-1024}"
+U_AGE="${U_AGE:-8}"
+U_MIN_UP="${U_MIN_UP:-3000}"
+U_MAX_DL="${U_MAX_DL:-1500}"
+U_HITS="${U_HITS:-2}"
+U_OK_DL="${U_OK_DL:-4000}"
+U_PROBATION="${U_PROBATION:-600}"
+U_IDLE_FORGET="${U_IDLE_FORGET:-2592000}"   # 30 сут без живого трафика через тоннель — забыть
+U_MAX="${U_MAX:-64}"
+U_SCAN="${U_SCAN:-8}"
+
+if [ "${LEARN_TEST:-0}" = "1" ]; then
+	BASE="${LEARN_BASE:-/tmp/sblearn-test}"
+	LOG="$BASE/subhub.log"; STATE="$BASE/learned.state"; MODE_FILE="$BASE/sb-learn.mode"
+	RS="$BASE/learned-tunnel.json"; NODE_CONF="$BASE/config.json"; USER_DIRECT="$BASE/user-direct.json"
+	RUN="$BASE/run"; LOCK_DIR="$BASE/sb-learn.lock"; USTATE="$BASE/learned-udp.state"; RS_IP="$BASE/learned-tunnel-ip.json"
+	STATE_D="$BASE/learned-direct.state"; RS_D="$BASE/learned-direct.json"; USER_TUNNEL="$BASE/user-tunnel.json"
+else
+	BASE=/etc/sing-box
+	LOG=/opt/var/log/subhub/subhub.log
+	STATE=/etc/sing-box/learned.state
+	MODE_FILE=/etc/sing-box/sb-learn.mode
+	RS=/etc/sing-box/rulesets/learned-tunnel.json
+	NODE_CONF=/etc/sing-box/config.json
+	USER_DIRECT=/etc/sing-box/rulesets/user-direct.json
+	RUN=/tmp/sb-learn; LOCK_DIR=/tmp/sb-learn.lock
+	USTATE=/etc/sing-box/learned-udp.state
+	RS_IP=/etc/sing-box/rulesets/learned-tunnel-ip.json
+	STATE_D=/etc/sing-box/learned-direct.state
+	RS_D=/etc/sing-box/rulesets/learned-direct.json
+	USER_TUNNEL=/etc/sing-box/rulesets/user-tunnel.json
+fi
+SEEN="$RUN/seen"          # id соединения -> первое появление и прошлый download
+CAND="$RUN/cand"          # строки: ts|домен|хост|id
+DOK="$RUN/dok"            # ts|хост|id — нормальные прямые соединения (контраст «висит всё к хосту или простой»)
+HF="$RUN/hflows"          # ts|домен|id|путь dir/tun|вид O (пошло) / S (висит) — для доменов в работе
+NEG="$RUN/neg"            # домен|до_когда — недавний вердикт «не учим» (сторона «в тоннель»)
+CANDR="$RUN/candr"        # как CAND, но «висит ЧЕРЕЗ ТОННЕЛЬ» (сторона «напрямую»)
+TOK="$RUN/tok"            # ts|хост|id — нормальные соединения через тоннель (контраст обратной стороны)
+NEGD="$RUN/negd"          # домен|до_когда — откаты стороны «напрямую»
+UCAND="$RUN/ucand"        # ts|сеть/24|id соединения|dst|источник — голоса мёртвых прямых UDP-потоков
+UNEG="$RUN/uneg"          # сеть|до_когда — недавний откат или plan-решение
+UPROB="$RUN/uprob"        # сеть|id — мёртвые потоки ЧЕРЕЗ тоннель во время испытания
+USCAN="$RUN/uscan"        # источник|до_когда — «сканер», игнорируется
+BANC="$RUN/banc"        # ts|домен|хост|id|dl — кандидаты бана (тоннель по tunnel-default)
+BANO="$RUN/bano"        # ts|домен|хост|id|dl — хосты в тоннеле по спискам владельца (только отчёт)
+BANQ="$RUN/banq"        # домен|до_когда — карантин после проверки (и бана, и «не бан»)
+
+# USTATE (флеш): сеть|когда_увели|статус probation/learned|испытание_до|последний_живой_через_тоннель
+
+mkdir -p "$RUN" 2>/dev/null   # forget/forget-udp/status могут прийти раньше первого тика (после ребута /tmp пуст)
+now() { if [ -n "${LEARN_NOW_FILE:-}" ]; then cat "$LEARN_NOW_FILE"; else date +%s; fi; }
+log() { mkdir -p "$(dirname "$LOG")"; echo "$(date '+%Y-%m-%d %H:%M:%S') $TAG $*" >> "$LOG"; }
+mode() { m=$(cat "$MODE_FILE" 2>/dev/null); [ "$m" = "apply" ] && echo apply || echo plan; }
+wan_ip() { ip -4 route show default 2>/dev/null | grep -o 'src [0-9.]*' | awk '{ print $2 }' | head -n 1; }
+sb_bin() { if [ -x /tmp/sing-box ] && [ "${LEARN_TEST:-0}" != "1" ]; then echo /tmp/sing-box; else echo sing-box; fi; }
+
+# домен второго уровня (eTLD+1, грубо): a.b.example.com -> example.com; x.co.uk -> x.co.uk
+base_domain() {
+	echo "$1" | awk -F. '{
+		n = NF; if (n <= 2) { print $0; exit }
+		sl = $(n-1)
+		if (length($n) == 2 && (sl == "co" || sl == "com" || sl == "net" || sl == "org" || sl == "ac" || sl == "gov"))
+			print $(n-2) "." $(n-1) "." $n
+		else print $(n-1) "." $n }' | tr 'A-Z' 'a-z'
+}
+
+# Консервативная защита родителя/потомков. Новый ключ обучения — точный FQDN,
+# поэтому сравнения только по равенству больше не защищают user-direct example.com.
+protected_host() {
+	[ -r "$1" ] || return 0
+	awk -v h="$2" '
+	 { s=$0; while (match(s, /"[.a-zA-Z0-9_-]+"/)) {
+	     v=tolower(substr(s,RSTART+1,RLENGTH-2)); s=substr(s,RSTART+RLENGTH)
+	     zone=(substr(v,1,1)=="."); sub(/^\./,"",v)
+	     if (index(v,".") || zone) {
+	       if (h==v || (length(h)>length(v) && substr(h,length(h)-length(v))=="." v) ||
+	           (length(v)>length(h) && substr(v,length(v)-length(h))=="." h)) found=1
+	     }
+	 } } END { exit !found }' "$1"
+}
+
+excluded() {  # $1=домен -> 0 = не учить
+	case "$1" in
+		*.ru|*.su|*.xn--p1ai|*.local|*.lan|*.invalid|localhost) return 0 ;;
+	esac
+	echo "$1" | grep -qE '^[0-9.]+$|:' && return 0                       # IP вместо имени
+	grep -q "\"server\": *\"[^\"]*$1\"" "$NODE_CONF" 2>/dev/null && return 0  # домены нод
+	protected_host "$USER_DIRECT" "$1" && return 0
+	protected_host "$NODE_CONF" "$1" && return 0
+	learned "$1" && return 0
+	return 1
+}
+
+excluded_rev() {  # $1=домен -> 0 = не учить «напрямую»
+	local dre
+	case "$1" in .*|*.local|*.lan|*.invalid|localhost) return 0 ;; esac
+	echo "$1" | grep -qE '^[0-9.]+$|:' && return 0
+	grep -q "\"server\": *\"[^\"]*$1\"" "$NODE_CONF" 2>/dev/null && return 0   # домены нод
+	# 29.11: точного домена может не быть ни в одном списке (в user-tunnel только gemini.google.com,
+	# а учат google.com). Защищаем и родителя: любая запись «<поддомен>.$1» в списке владельца или
+	# конфиге -> $1 не трогаем. Список недоступен -> защищаем (guard закрыт).
+	if [ ! -r "$USER_TUNNEL" ]; then once revnolist "пропуск: нет $USER_TUNNEL — «напрямую» не учим (guard закрыт)"; return 0; fi
+	dre=$(echo "$1" | sed 's/[.]/\\./g')
+	protected_host "$USER_TUNNEL" "$1" && return 0
+	protected_host "$NODE_CONF" "$1" && return 0
+	return 1
+}
+
+learned() { [ -f "$STATE" ] && awk -F'|' -v d="$1" '$1 == d && $3 != "trial" { f = 1 } END { exit !f }' "$STATE"; }
+
+# одна проба: $1=хост $2=direct|tunnel [$3=IP для direct] -> "good" (>= GOOD_BYTES) | "small" (маленький быстрый ответ — большие данные не доказаны) | "bad"
+probe() {
+	local host="$1" via="$2" w out code size tls total res=""
+	if [ "$via" = "direct" ]; then
+		w=$(wan_ip); [ -n "$w" ] || { echo bad; return; }
+		[ -n "${3:-}" ] && res="--resolve $host:443:$3"     # $3 = IP, на котором висел клиент
+		out=$(curl -s -o /dev/null -m "$PROBE_MAX" -r 0-262143 --interface "$w" $res \
+			-w '%{http_code} %{size_download} %{time_appconnect} %{time_total}' "https://$host/" 2>/dev/null)
+	else
+		# через тоннель — ТОЛЬКО clash API delay через селектор proxy (текущая нода). Вход :9091
+		# подчиняется раздельному роутингу: домен вне списков ушёл бы по нему НАПРЯМУЮ, и «A/B»
+		# сравнивал бы прямой путь с прямым (найдено 27.11 на gnode.cloud). delay = TLS+ответ.
+		tunnel_delay "https://$host/" >/dev/null && echo good || echo bad
+		return
+	fi
+	echo "$out" | awk -v gb="$GOOD_BYTES" -v slow="$SLOW_S" '{
+		code = $1 + 0; size = $2 + 0; tls = $3 + 0; total = $4 + 0
+		if (code == 0 || tls == 0) { print "bad"; exit }            # TLS не прошёл / нет ответа
+		if (size >= gb) { print "good"; exit }
+		if (total < slow) { print "small"; exit }                     # ответ маленький и быстрый: связь есть, большие данные НЕ доказаны
+		print "bad" }'
+}
+
+guards_ok() {
+	local w
+	w=$(wan_ip); [ -n "$w" ] || { once guard "пропуск: нет WAN"; return 1; }
+	curl -s -o /dev/null --interface "$w" -m 5 "$CHECK_URL" >/dev/null 2>&1 || { once guard "пропуск: канал напрямую не отвечает"; return 1; }
+	tunnel_delay "$TUN_CHECK" >/dev/null || { once guard "пропуск: тоннель не отвечает"; return 1; }
+	return 0
+}
+
+# строка в журнал не чаще раза в PROBE_WINDOW на ключ (без спама на каждом тике)
+once() {
+	local t f="$RUN/once.$1"
+	t=$(now)
+	if [ ! -f "$f" ] || [ $(( t - $(cat "$f") )) -ge "$PROBE_WINDOW" ]; then log "$2"; echo "$t" > "$f"; fi
+}
+
+# delay через текущую ноду селектора: печатает мс, rc 0; таймаут/ошибка — rc 1
+tunnel_delay() {
+	local u r
+	u=$(echo "$1" | sed 's/:/%3A/g; s#/#%2F#g')
+	r=$(curl -s -m "$(( PROBE_MAX + 2 ))" "$API/proxies/$TUN_SELECTOR/delay?url=$u&timeout=$(( PROBE_MAX * 1000 ))" 2>/dev/null)
+	case "$r" in *'"delay":'*) echo "$r" | sed 's/[^0-9]//g'; return 0 ;; esac
+	return 1
+}
+
+# собрать learned-tunnel.json из состояния, проверить компиляцией, атомарно заменить
+write_rs() {  # поля 7..9 новых строк: exact | IP,port,network | исходная цепочка
+	local sf="$1" rsf="$2" tag="$3" tmp="$2.new"
+	mkdir -p "$(dirname "$rsf")"
+	awk -F'|' '
+	 $3 != "trial" && NF {
+	   if ($1 !~ /^[.a-z0-9_-]+$/) { bad=1; next }
+	   if ($7=="exact") ex=ex (ex ? "," : "") "\"" $1 "\""
+	   else su=su (su ? "," : "") "\"" $1 "\""
+	 }
+	 END {
+	   if (bad) exit 1
+	   if (!ex && !su) ex="\"learned.invalid\""
+	   printf "{\"version\":3,\"rules\":["
+	   if (ex) printf "{\"domain\":[%s]}",ex
+	   if (su) printf "%s{\"domain_suffix\":[%s]}",ex ? "," : "",su
+	   print "]}"
+	 }' "$sf" > "$tmp" || { rm -f "$tmp"; return 1; }
+	if ! "$(sb_bin)" rule-set compile --output "$RUN/check.srs" "$tmp" >/dev/null 2>&1; then
+		rm -f "$tmp" "$RUN/check.srs"; log "ОШИБКА: $tag не прошёл проверку компиляцией — список не тронут"; return 1
+	fi
+	rm -f "$RUN/check.srs"
+	mv "$tmp" "$rsf"
+}
+write_ruleset() { write_rs "$STATE" "$RS" learned-tunnel; }
+write_ruleset_d() { write_rs "$STATE_D" "$RS_D" learned-direct; }
+
+# JSON /connections -> одна строка на соединение.
+# Быстрый путь: соединение sing-box отдаёт Go-map, Go сортирует ключи -> объект всегда начинается
+# с {"chains": (живой снимок 27.11; «id» — в середине, поэтому резать по нему нельзя). Разрез gsub'ом
+# дёшев. Посимвольная разбивка по глубине на busybox — ~3 с на опрос и load 6 (замер 27.11), она
+# только запасная: если соединения есть, а быстрый путь не дал ни одной записи (формат сменился).
+split_records() {
+	awk '{ s = s $0 } END {
+		if (index(s, "{\"chains\":") || index(s, "\"connections\":null") || index(s, "\"connections\":[]")) {
+			gsub(/\{"chains":/, "\n{\"chains\":", s); print s; exit }
+		print "SPLIT-SLOW" > "/dev/stderr"
+		split_depth(s) }
+	function split_depth(s,   d, q, e, st, n, i, c) {
+		d = 0; q = 0; e = 0; st = 0; n = length(s)
+		for (i = 1; i <= n; i++) {
+			c = substr(s, i, 1)
+			if (q) { if (e) e = 0; else if (c == "\\") e = 1; else if (c == "\"") q = 0; continue }
+			if (c == "\"") { q = 1; continue }
+			if (c == "{" || c == "[") { d++; if (c == "{" && d == 3) st = i }
+			else if (c == "}" || c == "]") { if (c == "}" && d == 3 && st) { print substr(s, st, i - st + 1); st = 0 } d-- }
+		} }' 2> "$RUN/split.err"
+	if [ -s "$RUN/split.err" ] && [ ! -f "$RUN/split-slow.warned" ]; then
+		log "предупреждение: формат /connections сменился (нет {\"chains\":) — медленная разбивка по глубине; проверить sb-learn"
+		: > "$RUN/split-slow.warned"
+	fi
+}
+
+# --- детектор: один опрос /connections ---
+snapshot() {
+	local f="$RUN/snapshot.json"
+	mkdir -p "$RUN" 2>/dev/null
+	if ! curl -fsS -m 5 --max-filesize "$SNAP_MAX" "$API/connections" > "$f" 2>/dev/null; then
+		echo transport > "$RUN/observe-error"; return 1
+	fi
+	# API внутренний и отдаёт компактный JSON. Проверяем оболочку/баланс до любых
+	# обновлений состояния. Строки удаляются целиком, скобки в rule не считаются.
+	if ! awk '
+	 { s=s $0 } END {
+	   if (s !~ /^\{.*\}$/ || s !~ /"connections"[ \t]*:[ \t]*(\[|null)/) exit 1
+	   gsub(/"([^"\\]|\\.)*"/,"S",s)
+	   a=s; b=s; c=s; d=s
+	   if (gsub(/\{/,"",a)!=gsub(/\}/,"",b) || gsub(/\[/,"",c)!=gsub(/\]/,"",d)) exit 1
+	 }' "$f"; then echo format > "$RUN/observe-error"; return 1; fi
+	rm -f "$RUN/observe-error"
+}
+poll_once() {
+	local t lp
+	mkdir -p "$RUN"; touch "$SEEN" "$CAND"
+	snapshot || return 1
+	t=$(now); : > "$RUN/uflows"
+	lp=$(lan_prefix)
+	[ -n "$lp" ] || { echo lan-unknown > "$RUN/observe-error"; return 1; }
+	split_records < "$RUN/snapshot.json" \
+	| awk -v t="$t" -v seenf="$SEEN" -v da="$DIAL_AGE" -v ha="$HS_AGE" -v hb="$HS_BYTES" \
+		-v fa="$FREEZE_AGE" -v flo="$FREEZE_LO" -v fhi="$FREEZE_HI" -v uf="$RUN/uflows" -v okb="$OK_BYTES" -v statef="$STATE" -v statedf="$STATE_D" -v dokf="$DOK" -v tokf="$TOK" -v bsm="$BAN_OBS_MAX" -v lp="$lp" -v ban="$BAN_ENABLE" '
+		function bd(h,   n, p, sl) {   # домен второго уровня (как base_domain)
+			h = tolower(h); n = split(h, p, "."); if (n <= 2) return h
+			sl = p[n - 1]
+			if (length(p[n]) == 2 && (sl == "co" || sl == "com" || sl == "net" || sl == "org" || sl == "ac" || sl == "gov")) return p[n - 2] "." p[n - 1] "." p[n]
+			return p[n - 1] "." p[n]
+		}
+		# ISO-8601 из API ("2026-11-27T20:05:23.314+03:00") -> unix-время (дни от гражданской даты)
+		function epoch(s,   y, mo, d, h, mi, se, sg, oh, om, era, yoe, doy, doe, z) {
+			y = substr(s, 1, 4) + 0; mo = substr(s, 6, 2) + 0; d = substr(s, 9, 2) + 0
+			h = substr(s, 12, 2) + 0; mi = substr(s, 15, 2) + 0; se = substr(s, 18, 2) + 0
+			z = substr(s, length(s) - 5); sg = substr(z, 1, 1)
+			oh = 0; om = 0
+			if (sg == "+" || sg == "-") { oh = substr(z, 2, 2) + 0; om = substr(z, 5, 2) + 0 }
+			if (mo <= 2) y--
+			era = int(y / 400); yoe = y - era * 400
+			doy = int((153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5) + d - 1
+			doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+			off = (oh * 3600 + om * 60) * (sg == "-" ? -1 : 1)
+			return (era * 146097 + doe - 719468) * 86400 + h * 3600 + mi * 60 + se - off
+		}
+		BEGIN { while ((getline l < seenf) > 0) { split(l, a, " "); prevdl[a[1]] = a[3] } close(seenf)
+		        while ((getline l < statef) > 0) { split(l, a, "|"); inst[a[1]] = 1; if(a[7]!="exact") legacy[a[1]]=1 } close(statef)
+		        while ((getline l < statedf) > 0) { split(l, a, "|"); inst[a[1]] = 1; if(a[7]!="exact") legacy[a[1]]=1 } close(statedf) }
+		{
+			id = ""; host = ""; ch = ""; up = 0; dl = 0; port = ""; st = ""
+			if (match($0, /"id":"[^"]*"/)) id = substr($0, RSTART + 6, RLENGTH - 7)
+			if (match($0, /"host":"[^"]*"/)) host = substr($0, RSTART + 8, RLENGTH - 9)
+			if (match($0, /"chains":\[[^]]*\]/)) ch = substr($0, RSTART + 9, RLENGTH - 9)
+			if (match($0, /"upload":[0-9]+/)) up = substr($0, RSTART + 9, RLENGTH - 9) + 0
+			if (match($0, /"download":[0-9]+/)) dl = substr($0, RSTART + 11, RLENGTH - 11) + 0
+			if (match($0, /"destinationPort":"?[0-9]+/)) { port = substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, "", port) }
+			if (match($0, /"start":"[^"]*"/)) st = substr($0, RSTART + 9, RLENGTH - 10)
+			nw = ""; dip = ""; sip = ""; rl = ""
+			if (match($0, /"rule":"[^"]*"/)) rl = substr($0, RSTART + 8, RLENGTH - 9)
+			if (match($0, /"network":"[a-z]*"/)) nw = substr($0, RSTART + 11, RLENGTH - 12)
+			if (match($0, /"destinationIP":"[0-9.]*"/)) dip = substr($0, RSTART + 17, RLENGTH - 18)
+			if (match($0, /"sourceIP":"[0-9.]*"/)) sip = substr($0, RSTART + 12, RLENGTH - 13)
+			if (id == "" || index(sip,lp)!=1) next
+			print id, t, dl > (seenf ".n")
+			if (nw == "udp") {   # UDP — своя ветка (udp_poll): путь|сеть/24|id|dst|источник|порт|возраст|отправлено|получено
+				if (dip == "" || st == "" || split(dip, o, ".") != 4) next
+				print ((ch == "[\"direct\"]") ? "dir" : "tun") "|" o[1] "." o[2] "." o[3] ".0/24|" id "|" dip "|" sip "|" (port + 0) "|" (t - epoch(st)) "|" up "|" dl > uf
+				next
+			}
+			host=tolower(host); sub(/\.$/,"",host)
+			if (host !~ /^[a-z0-9][a-z0-9.-]*[a-z0-9]$/ || host ~ /\.\./ || length(host)>253 || (port != "443" && port != "80") || st == "") next
+			path = (ch == "[\"direct\"]") ? "dir" : "tun"
+			born=epoch(st); age = t - born; d = host
+			if (!(d in inst)) d = bd(host)
+			tuple=dip "," port "," nw; ctx=tuple "," ch
+			cls = ""
+			if (up == 0 && dl == 0 && age >= da) cls = "DIAL"
+			else if (up > 0 && dl < hb && age >= ha) cls = "HS"
+			else if (up > 0 && dl >= flo && dl <= fhi && age >= fa && (id in prevdl) && dl == prevdl[id]) cls = "FREEZE"
+			ok = ((dl >= okb && !(id in prevdl) && age<=120) || ((id in prevdl) && dl > prevdl[id] && dl >= hb)) ? 1 : 0
+			# S — висит, O — пошло. Голос-кандидат: висит НАПРЯМУЮ. Здоровье/зависание домена в работе — любой путь.
+			if (path == "dir" && ok) print t "|" host "|" id "|" ctx >> dokf
+			if (path == "tun" && ok) print t "|" host "|" id "|" ctx >> tokf
+			# td = широкая зона tunnel-default И не упомянуты списки тоннеля (29.11: слитое правило
+			# покрасило бы td все соединения, включая защищённые списками)
+						tflag = (index(rl, "tunnel-default") && !index(rl, "user-tunnel") && !index(rl, "ru-blocked") && !index(rl, "itdog") && !index(rl, "up-")) ? "td" : ""
+			oflag = index(rl, "user-tunnel") ? "own" : ""
+			if (cls != "") print "S|" t "|" d "|" host "|" id "|" cls "|" dip "|" path "|" sip "|" tflag "|" tuple "|" ch "|" born
+			else if (ok && (d in inst)) print "O|" t "|" d "|" host "|" id "||" dip "|" path "|" sip "|" tflag "|" tuple "|" ch "|" born
+			# детектор банов: через тоннель ответ ПРИШЁЛ, но мелкий -> кандидат на проверку (код/редирект смотрим запросом)
+			if (ban==1 && path == "tun" && up > 0 && dl > 0 && dl <= bsm && tflag == "td") print "B|" t "|" d "|" host "|" id "|" dl
+			if (ban==1 && path == "tun" && up > 0 && dl > 0 && dl <= bsm && oflag == "own") print "R|" t "|" d "|" host "|" id "|" dl
+		}' > "$RUN/stalls"
+	[ -f "$SEEN.n" ] && mv "$SEEN.n" "$SEEN" || : > "$SEEN"
+	touch "$HF" "$CANDR"
+	while IFS='|' read -r kind ts d host id cls dip path sip rr tuple chain born; do
+		[ -n "$d" ] || continue
+		if [ "$kind" = "B" ]; then
+			grep -qF "|$id|" "$BANC" 2>/dev/null || echo "$ts|$d|$host|$id|$cls" >> "$BANC"
+			continue
+		fi
+		if [ "$kind" = "R" ]; then
+			grep -qF "|$id|" "$BANO" 2>/dev/null || echo "$ts|$d|$host|$id|$cls" >> "$BANO"
+			continue
+		fi
+		if has "$STATE" "$d" || has "$STATE_D" "$d"; then           # домен в работе: здоровье по пути
+			grep -qF "|$id|$path|$kind|" "$HF" || echo "$ts|$d|$id|$path|$kind|$tuple|$born|$chain" >> "$HF"
+		fi
+		[ "$kind" = "S" ] || continue
+		if [ "$path" = "dir" ]; then                               # сторона «в тоннель»: висит напрямую
+			st=$(field "$STATE" "$d" 3); [ -z "$st" ] || [ "$st" = "trial" ] || continue
+			has "$STATE_D" "$d" && continue                         # его напрямую поставили мы — решает обратная сторона
+			excluded "$d" && continue
+			has "$USCAN" "$sip" && continue                             # источник-«сканер» — не голосует
+			grep -qF "|$id|" "$CAND" 2>/dev/null || echo "$ts|$d|$host|$id|$cls|$dip|$sip|$tuple|$chain" >> "$CAND"
+		else                                                       # сторона «напрямую»: висит через тоннель
+			st=$(field "$STATE_D" "$d" 3); [ -z "$st" ] || [ "$st" = "trial" ] || continue
+			has "$STATE" "$d" && continue                           # в тоннель его поставили мы — решает прямая сторона
+			excluded_rev "$d" && continue
+			gov_degraded && { once govdeg "пропуск: governor недавно переключал ноду — «в тоннеле» сейчас висит всё, «напрямую» не учим"; continue; }
+			# 28.11: «напрямую» учим ТОЛЬКО то, что в тоннеле по широкому правилу зон (tunnel-default), и только по
+			# надёжным признакам (DIAL / HS = 0 байт). Списки блокировок и выбор владельца не трогаем (telegram.org
+			# ложно ушёл напрямую на 4 мин); FREEZE через тоннель — обычно скорость ноды, а не сайт.
+			[ "$rr" = "td" ] || continue
+			[ "$cls" = "DIAL" ] || [ "$cls" = "HS" ] || continue
+			has "$USCAN" "$sip" && continue
+			grep -qF "|$id|" "$CANDR" 2>/dev/null || echo "$ts|$d|$host|$id|$cls|$dip|$sip|$tuple|$chain" >> "$CANDR"
+		fi
+	done < "$RUN/stalls"
+	awk -F'|' -v t="$t" -v w="$CAND_WINDOW" '$1 > t - w' "$CAND" > "$CAND.n"; mv "$CAND.n" "$CAND"
+	awk -F'|' -v t="$t" -v w="$CAND_WINDOW" '$1 > t - w' "$CANDR" > "$CANDR.n"; mv "$CANDR.n" "$CANDR"   # 30.11: не чистился — голоса копились с 28.11 и могли переоткрыть испытание
+	echo "$t" > "$RUN/last-observe"
+	return 0
+}
+
+# --- решения по реальному трафику ---
+
+side() {  # tun | dir — переменные стороны
+	if [ "$1" = "tun" ]; then
+		SF="$STATE"; CF="$CAND"; OKF="$DOK"; NF="$NEG"; CONF=tun; WR=write_ruleset; TO="тоннель"; BACK="напрямую"
+	else
+		SF="$STATE_D"; CF="$CANDR"; OKF="$TOK"; NF="$NEGD"; CONF=dir; WR=write_ruleset_d; TO="напрямую"; BACK="в тоннель"
+	fi
+}
+hf_count() {  # домен с_момента путь вид -> число РАЗНЫХ соединений
+	awk -F'|' -v d="$1" -v s="$2" -v p="$3" -v k="$4" '$2 == d && $1 >= s && $4 == p && $5 == k { c[$3] = 1 } END { n = 0; for (i in c) n++; print n }' "$HF"
+}
+votes_since() {  # файл_голосов домен с_момента -> голосов (разные соединения)
+	awk -F'|' -v d="$2" -v s="$3" -v scope="${scope:-}" -v tuple="${tuple:-}" -v chain="${chain:-}" \
+	 '$2 == d && $1 >= s && (scope!="exact" || ($8==tuple && $9==chain)) { c[$4] = 1 }
+	 END { n = 0; for (i in c) n++; print n }' "$1"
+}
+classes() {  # файл_голосов домен -> «HS×3 FREEZE×1»
+	awk -F'|' -v d="$2" '$2 == d { print $5 }' "$1" | sort | uniq -c | awk '{ printf "%s%s×%s", (n++ ? " " : ""), $2, $1 }'
+}
+ladder_at() { echo "$LADDER" | awk -v i="$1" '{ print (i <= NF) ? $i : $NF }'; }
+put() { drop "$1" "$2"; echo "$3" >> "$1"; }
+
+GUARD=""; GUARD_AT=0
+guards_cached() {  # guard'ы — не чаще раза за тик
+	[ $(( $(now) - GUARD_AT )) -lt "$GUARD_TTL" ] || GUARD=""
+	[ -n "$GUARD" ] || { guards_ok && GUARD=ok || GUARD=bad; }
+	GUARD_AT=$(now)
+	[ "$GUARD" = "ok" ]
+}
+
+GOVDEG=""
+gov_switch_ago() {  # 0 = governor переключал ноду за последние GOV_PAUSE с (шторм: «в тоннеле висит всё»)
+	local ts ago
+	[ -s "$LOG" ] || return 1
+	ts=$(grep "API-SWITCH" "$LOG" 2>/dev/null | tail -n 1 | cut -c1-19)
+	[ -n "$ts" ] || return 1
+	ago=$(date -d "@$(( $(now) - GOV_PAUSE ))" '+%Y-%m-%d %H:%M:%S' 2>/dev/null) || return 1
+	[ "$ts" \> "$ago" ] && return 0
+	return 1
+}
+gov_degraded() {  # кэш на вызов (grep по журналу — 1 раз за запуск)
+	[ -n "$GOVDEG" ] || { GOVDEG=no; gov_switch_ago && GOVDEG=yes; }
+	[ "$GOVDEG" = "yes" ]
+}
+
+prune_common() {
+	local t
+	t=$(now); touch "$NEG" "$NEGD" "$CAND" "$CANDR" "$HF" "$DOK" "$TOK"
+	[ -f "$STATE" ] || : > "$STATE"; [ -f "$STATE_D" ] || : > "$STATE_D"
+	for f in "$NEG" "$NEGD"; do awk -F'|' -v t="$t" '$2 > t' "$f" > "$f.n"; mv "$f.n" "$f"; done
+	awk -F'|' -v t="$t" -v w="$T_TRIAL" '$1 > t - w * 2' "$HF" > "$HF.n"; mv "$HF.n" "$HF"
+	for f in "$DOK" "$TOK"; do awk -F'|' -v t="$t" -v w="$CAND_WINDOW" '$1 > t - w' "$f" > "$f.n"; mv "$f.n" "$f"; done
+	# миграция старого формата (домен|когда|ступень|след_проверка|хороших|хост) — ступень числом в поле 3
+	if awk -F'|' '$3 ~ /^[0-9]+$/ { found=1 } END { exit !found }' "$STATE"; then
+		awk -F'|' 'BEGIN { OFS = "|" } $3 ~ /^[0-9]+$/ { print $1, $2, "learned", $4, $3, $6; next } NF { print }' "$STATE" > "$STATE.n"; mv "$STATE.n" "$STATE"
+	fi
+}
+
+tcp_scan() {  # 28.11 11:15: один клиент обхода блокировок дал 7 «кандидатов» разом (fixtelega/notelega/stopblocking...)
+	local t s f
+	t=$(now); touch "$USCAN"
+	for f in "$CAND" "$CANDR"; do
+		for s in $(awk -F'|' '$7 != "" { print $7 "|" $2 }' "$f" | sort -u | cut -d'|' -f1 | uniq -c | awk -v k="$U_SCAN" '$1 >= k { print $2 }'); do
+			has "$USCAN" "$s" || { echo "$s|$(( t + 3600 ))" >> "$USCAN"
+				log "TCP: $s за ${CAND_WINDOW}с завис на >= $U_SCAN разных доменах сразу (похоже на сканер/перебор) — его соединения не учим 1 ч"; }
+			awk -F'|' -v s="$s" '$7 != s' "$f" > "$f.n"; mv "$f.n" "$f"
+		done
+	done
+}
+
+decide() {  # tun | dir — решения стороны по реальному трафику
+	local t d since st until lvl host ok bad n changed=0 minok scope tuple chain target rsf live_tags first_node
+	side "$1"; t=$(now)
+	target="$SF"; SF="$RUN/state.$1.next"
+	cp "$target" "$SF"
+	cp "$CF" "$CF.rollback"; cp "$NF" "$NF.rollback"
+	if [ "$1" = tun ]; then rsf="$RS"; else rsf="$RS_D"; fi
+	# A) домены в работе
+	cp "$SF" "$RUN/state.snap"
+	# получить список живых нодов один раз для проверки живости цепочек
+	live_tags=$(curl -s -m 3 "$API/proxies" 2>/dev/null | grep -o '"[a-z0-9-]*":{"type"' | tr -d '":{' | head -50)
+	while IFS='|' read -r d since st until lvl host scope tuple chain; do
+		[ -n "$d" ] || continue
+		case "$st" in
+		probation)
+			# проверка живости цепочки: если первый нод исчез из пула — сбросить контекст
+			if [ -n "$chain" ] && [ -n "$live_tags" ]; then
+				first_node=$(echo "$chain" | sed 's/^\["\([^"]*\).*/\1/')
+				if ! echo "$live_tags" | grep -qw "$first_node"; then
+					put "$SF" "$d" "$d|$t|probation|$(( t + T_PROB ))|0|$host|||"; changed=1
+					log "$d: цепочка ушла ($first_node не найден), сброшен контекст tuple/chain"
+					continue
+				fi
+			fi
+			ok=$(hf_count "$d" "$since" "$CONF" O); bad=$(hf_count "$d" "$since" "$CONF" S)
+			minok=1; [ "$CONF" = "dir" ] && minok=$REV_MIN_CONNS   # 29.11: «напрямую» — строже (1 соединение не доказательство)
+			if [ "$ok" -ge "$minok" ] && [ "$bad" -eq 0 ]; then
+				put "$SF" "$d" "$d|$t|learned|$(( t + $(ladder_at 1) ))|1|$host|$scope|$tuple|$chain"; changed=1
+				log "$d выучен «$TO»: там пошло (соединений $ok); проба «$BACK» через $(( $(ladder_at 1) / 3600 )) ч"
+			elif [ "$bad" -ge "$STALL_HITS" ] && guards_cached; then
+				drop "$SF" "$d"; changed=1; echo "$d|$(( t + NEG_TTL ))" >> "$NF"
+				log "$d -> обратно «$BACK»: «$TO» тоже висит (соединений $bad) — сайт лежит сам; не трогаем $(( NEG_TTL / 3600 )) ч"
+			elif [ "$t" -ge "$until" ] && [ "$ok" -gt 0 ]; then
+				drop "$SF" "$d"; changed=1; echo "$d|$(( t + 3600 ))" >> "$NF"
+				log "$d -> обратно «$BACK»: мало доказательств (соединений $ok < $minok); не трогаем 1 ч"
+			elif [ "$t" -ge "$until" ]; then
+				drop "$SF" "$d"; changed=1; echo "$d|$(( t + 3600 ))" >> "$NF"
+				log "$d -> обратно «$BACK»: за испытание трафика «$TO» не было; не трогаем 1 ч"
+			fi ;;
+		learned)
+			if [ "$t" -ge "$until" ]; then
+				put "$SF" "$d" "$d|$t|trial|$(( t + T_TRIAL ))|$lvl|$host|$scope|$tuple|$chain"; changed=1
+				log "$d: проба «$BACK» на $(( T_TRIAL / 60 )) мин (ступень $lvl) — висит снова -> сразу обратно «$TO»"
+			fi ;;
+		trial)
+			bad=$(votes_since "$CF" "$d" "$since")
+			if [ "$CONF" = "tun" ]; then ok=$(hf_count "$d" "$since" dir O); else ok=$(hf_count "$d" "$since" tun O); fi
+			if [ "$bad" -ge "$STALL_HITS" ] && guards_cached; then
+				lvl=$(( lvl + 1 ))
+				put "$SF" "$d" "$d|$t|learned|$(( t + $(ladder_at "$lvl") ))|$lvl|$host|$scope|$tuple|$chain"; changed=1
+				awk -F'|' -v d="$d" '$2 != d' "$CF" > "$CF.n"; mv "$CF.n" "$CF"
+				log "$d -> снова «$TO»: «$BACK» висит (соединений $bad); следующая проба через $(( $(ladder_at "$lvl") / 3600 )) ч"
+			elif [ "$ok" -ge "$TRIAL_OK" ] && [ "$bad" -eq 0 ]; then
+				drop "$SF" "$d"; changed=1
+				log "$d забыт: «$BACK» снова работает (соединений $ok без зависаний)"
+			elif [ "$t" -ge "$until" ] && [ "$ok" -eq 0 ] && [ "$bad" -eq 0 ] && [ "$t" -ge $(( since + 604800 )) ]; then
+				drop "$SF" "$d"; changed=1; log "$d забыт: неделю без трафика"
+			fi ;;
+		esac                                            # mask — постоянная, решает masks()
+	done < "$RUN/state.snap"
+	# B) новые кандидаты -> испытание
+	for d in $(cut -d'|' -f2 "$CF" | sort | uniq -c | awk -v h="$STALL_HITS" '$1 >= h { print $2 }'); do
+		has "$SF" "$d" && continue
+		has "$NF" "$d" && { awk -F'|' -v d="$d" '$2 != d' "$CF" > "$CF.n"; mv "$CF.n" "$CF"; continue; }
+		# контраст по ХОСТУ: голоса только от хостов, к которым тем же путём за окно ничего нормально не прошло
+		host=$(awk -F'|' -v d="$d" -v okf="$OKF" 'BEGIN { while ((getline l < okf) > 0) { split(l, a, "|"); okh[a[2] "|" a[4]] = 1 } close(okf) }
+			$2 == d && !(($3 "|" $8 "," $9) in okh) { key=$3 "|" $8 "|" $9; c[key]++ }
+			END { for (h in c) { n += c[h]; if (c[h] > m) { m = c[h]; b = h } }; print b "|" n+0 }' "$CF")
+		n=${host##*|}; host=${host%|*}; chain=${host##*|}; host=${host%|*}; tuple=${host##*|}; host=${host%|*}
+		[ -n "$host" ] && [ "$n" -ge "$STALL_HITS" ] || continue
+		guards_cached || break
+		[ "$CONF" = "dir" ] && gov_degraded && { once govdeg "пропуск: governor недавно переключал ноду — кандидатов «напрямую» не уводим"; continue; }
+		if [ "$(mode)" != "apply" ]; then
+			echo "$d|$(( t + NEG_TTL ))" >> "$NF"
+			log "PLAN увёл бы $d «$TO» на испытание (хост $host; зависания «$BACK»: $(classes "$CF" "$d"))"
+			continue
+		fi
+		n=0; [ -s "$SF" ] && n=$(grep -c . "$SF")
+		[ "$n" -lt "$MAX_LEARNED" ] || { once "cap$1" "лимит $MAX_LEARNED доменов («$TO») — $d не уведён"; break; }
+		put "$SF" "$d" "$d|$t|probation|$(( t + T_PROB ))|0|$host|exact|$tuple|$chain"; changed=1
+		log "$d -> «$TO» на испытание $(( T_PROB / 60 )) мин (хост $host; зависания «$BACK»: $(classes "$CF" "$d"))"
+		awk -F'|' -v d="$d" '$2 != d' "$CF" > "$CF.n"; mv "$CF.n" "$CF"
+	done
+	if [ "$changed" = "1" ]; then
+		if write_rs "$SF" "$rsf" "learned-tunnel" && cp "$SF" "$target.new" && mv "$target.new" "$target"; then
+			echo "$t" > "$RUN/last-apply"
+		else
+			cp "$CF.rollback" "$CF"; cp "$NF.rollback" "$NF"
+			write_rs "$target" "$rsf" "learned-tunnel rollback" || true
+			log "ОШИБКА: решение «$TO» не применено; состояние и голоса сохранены для повторной проверки"
+		fi
+	fi
+	rm -f "$SF" "$CF.rollback" "$NF.rollback"
+	return 0
+}
+
+# маски зон: >= MASK_MIN выученных доменов зоны в одну сторону и ни одного в обратную -> «.зона» в тот же список
+masks() {
+	local t z sf of wr to changed_t=0 changed_d=0
+	t=$(now)
+	for sd in tun dir; do
+		if [ "$sd" = "tun" ]; then sf="$STATE"; of="$STATE_D"; to="тоннель"; else sf="$STATE_D"; of="$STATE"; to="напрямую"; fi
+		# снять маску, если в зоне появился домен с противоположным решением
+		for z in $(awk -F'|' '$3 == "mask" { print substr($1, 2) }' "$sf"); do
+			if awk -F'|' -v z="$z" '$3 != "mask" && $1 ~ ("\\." z "$") { f = 1 } END { exit !f }' "$of"; then
+				drop "$sf" ".$z"; [ "$sd" = "tun" ] && changed_t=1 || changed_d=1
+				log "маска .$z («$to») снята: в зоне есть домен с обратным решением"
+			fi
+		done
+		# поставить маску
+		for z in $(awk -F'|' '$3 == "learned" && $1 !~ /^\./ { n = split($1, p, "."); print p[n] }' "$sf" | sort | uniq -c | awk -v m="$MASK_MIN" '$1 >= m { print $2 }'); do
+			case "$MASK_SKIP" in *" $z "*) continue ;; esac
+			has "$sf" ".$z" && continue
+			grep -q "\"\\.$z\"" "$USER_TUNNEL" 2>/dev/null && continue        # зону уже задал владелец
+			awk -F'|' -v z="$z" '$3 != "mask" && $1 ~ ("\\." z "$") { f = 1 } END { exit !f }' "$of" && continue
+			[ "$(mode)" = "apply" ] || { once "mask$z" "PLAN маска .$z («$to»): выучено доменов зоны >= $MASK_MIN"; continue; }
+			echo ".$z|$t|mask|0|0|auto" >> "$sf"; [ "$sd" = "tun" ] && changed_t=1 || changed_d=1
+			log "маска .$z -> «$to»: выучено доменов зоны >= $MASK_MIN, обратных решений нет"
+		done
+	done
+	[ "$changed_t" = "1" ] && { write_ruleset || true; }
+	[ "$changed_d" = "1" ] && { write_ruleset_d || true; }
+	return 0
+}
+
+# --- детектор банов (этап 0) ---
+mem_free_kb() { awk '/^MemAvailable:/ { print $2; exit }' "${LEARN_MEM_FILE:-/proc/meminfo}" 2>/dev/null; }
+# временный процесс пробы — с oom_score_adj=1000 (правило 11): при нехватке памяти убивается проба, не sing-box
+curl_oom() { ( [ -w /proc/self/oom_score_adj ] && echo 1000 > /proc/self/oom_score_adj; exec curl "$@" ); }
+redir_foreign() {  # $1=url редиректа $2=хост -> 0, если редирект на ЧУЖОЙ домен
+	local u="$1" h="$2" rh
+	case "$u" in http://*|https://*) ;; *) return 1 ;; esac
+	rh=$(echo "$u" | sed 's#^[a-z]*://##; s#/.*##; s#:.*##')
+	[ -n "$rh" ] || return 1
+	[ "$rh" = "$h" ] && return 1
+	[ "$(base_domain "$rh")" != "$(base_domain "$h")" ] || return 1
+	return 0
+}
+# проба хоста: «через тоннель» (mx-in :9091) и «напрямую» (bind на WAN, правило 5)
+ban_probe() {  # $1=хост; результат в BT_CODE/BT_SIZE/BT_REDIR и BD_CODE/BD_SIZE/BD_REDIR
+	local h="$1" w
+	BT_CODE=""; BT_SIZE=""; BT_REDIR=""; BD_CODE=""; BD_SIZE=""; BD_REDIR=""
+	w=$(wan_ip); [ -n "$w" ] || return 1
+	set -- $(curl_oom -s -o /dev/null -m "$BAN_PROBE_MAX" --proxy "$BAN_TUNNEL_PROXY" -w '%{http_code} %{size_download} %{time_appconnect} %{time_total} %{redirect_url}' "https://$h/" 2>/dev/null)
+	[ $# -ge 2 ] || return 1
+	BT_CODE="$1"; BT_SIZE="$2"; BT_REDIR="${5:-}"
+	set -- $(curl_oom -s -o /dev/null -m "$BAN_PROBE_MAX" --interface "$w" -w '%{http_code} %{size_download} %{time_appconnect} %{time_total} %{redirect_url}' "https://$h/" 2>/dev/null)
+	[ $# -ge 2 ] || return 1
+	BD_CODE="$1"; BD_SIZE="$2"; BD_REDIR="${5:-}"
+	return 0
+}
+ban_verdict() {  # $1=хост -> "ban" | "no" (по результатам ban_probe)
+	local h="$1"
+	# напрямую должно быть НОРМАЛЬНО (иначе сайт лежит сам — вердикта нет)
+	case "$BD_CODE" in 2*|3*) ;; *) echo no; return ;; esac
+	case " $BAN_CODES " in *" $BD_CODE "*) echo no; return ;; esac
+	case "$BD_SIZE" in ''|*[!0-9]*) echo no; return ;; esac
+	[ "$BD_SIZE" -ge "$BAN_DIRECT_MIN" ] || { echo no; return; }
+	# через тоннель — отказ
+	case "$BT_CODE" in 2*|3*|4*|5*) ;; *) echo no; return ;; esac
+	case " $BAN_CODES " in *" $BT_CODE "*) echo ban; return ;; esac
+	case "$BT_SIZE" in ''|*[!0-9]*) ;; *) [ "$BT_SIZE" -le "$BAN_TUNNEL_MAX" ] && { echo ban; return; } ;; esac
+	[ -n "$BT_REDIR" ] && redir_foreign "$BT_REDIR" "$h" && { echo ban; return; }
+	# soft-ban: через тоннель HTTP 200 но ответ значительно меньше прямого
+	# (страница CAPTCHA / «доступ запрещён» нормального размера — Reddit, Cloudflare)
+	# порог: прямой ответ минимум в 4 раза больше тоннельного
+	case "$BT_CODE" in 2*)
+		case "$BT_SIZE" in ''|*[!0-9]*) ;; *)
+			[ "$BD_SIZE" -ge $(( BT_SIZE * 4 )) ] && [ "$BT_SIZE" -ge "$BAN_TUNNEL_MAX" ] && { echo ban; return; }
+		;; esac
+	;; esac
+	echo no
+}
+ban_cands() {  # файл -> список "ts|домен|хост" (по одному, самый свежий на домен)
+	awk -F'|' -v t="$(now)" -v w="$BAN_WINDOW" '$1 > t - w { if (!($2 in ts) || $1 > ts[$2]) { ts[$2]=$1; h[$2]=$3 } } END { for (x in ts) printf "%s|%s|%s\n", ts[x], x, h[x] }' "$1" | sort -t'|' -k1,1nr
+}
+ban_detect() {
+	local t d host mem n cand rest ver cnt dre probe=0
+	t=$(now)
+	touch "$BANC" "$BANO" "$BANQ"
+	awk -F'|' -v t="$t" '$2 > t' "$BANQ" > "$BANQ.n"; mv "$BANQ.n" "$BANQ"
+	awk -F'|' -v t="$t" -v w="$BAN_WINDOW" '$1 > t - w' "$BANC" > "$BANC.n"; mv "$BANC.n" "$BANC"
+	awk -F'|' -v t="$t" -v w="$BAN_WINDOW" '$1 > t - w' "$BANO" > "$BANO.n"; mv "$BANO.n" "$BANO"
+	[ "$BAN_ENABLE" = "1" ] || return 0
+	mem=$(mem_free_kb)
+	if [ -n "$mem" ] && [ "$mem" -lt "$BAN_MEM_MIN" ]; then
+		once banmem "пропуск: мало свободной памяти ($mem кБ) — баны через тоннель не проверяем"
+		return 0
+	fi
+	gov_degraded && { once bangov "детектор банов: пауза — governor недавно переключал ноду (шторм нод: «в тоннеле» сейчас висит всё)"; return 0; }
+	guards_cached || { once banmem "пропуск: канал или тоннель не отвечает — баны не проверяем"; return 0; }
+	# 1) широкая зона tunnel-default: бан через тоннель -> испытание «напрямую»
+	for cand in $(ban_cands "$BANC"); do
+		[ "$probe" -ge "$BAN_MAX_PROBES" ] && break
+		rest=${cand#*|}; d=${rest%%|*}; host=${rest#*|}
+		[ -n "$d" ] && [ -n "$host" ] || continue
+		excluded_rev "$d" && continue
+		grep -q "\"$d\"" "$USER_DIRECT" 2>/dev/null && continue
+		has "$STATE" "$d" && continue
+		has "$STATE_D" "$d" && continue
+		has "$NEG" "$d" && continue
+		has "$NEGD" "$d" && continue
+		has "$BANQ" "$d" && continue
+		probe=$(( probe + 1 ))
+		ban_probe "$host" || continue
+		ver=$(ban_verdict "$host")
+		echo "$d|$(( t + BAN_NEG_TTL ))" >> "$BANQ"
+		awk -F'|' -v d="$d" '$2 != d' "$BANC" > "$BANC.n"; mv "$BANC.n" "$BANC"
+		[ "$ver" = "ban" ] || continue
+		if [ "$(mode)" != "apply" ]; then
+			log "PLAN увёл бы $d «напрямую»: через тоннель бан (хост $host)"
+			continue
+		fi
+		cnt=0; [ -s "$STATE_D" ] && cnt=$(grep -c . "$STATE_D")
+		[ "$cnt" -lt "$MAX_LEARNED" ] || { once banlim "лимит $MAX_LEARNED доменов («напрямую») — $d не уведён"; break; }
+		put "$STATE_D" "$d" "$d|$t|probation|$(( t + T_PROB ))|0|$host"
+		write_ruleset_d
+		log "$d -> «напрямую» на испытание $(( T_PROB / 60 )) мин: через тоннель бан (хост $host; код $BT_CODE, $BT_SIZE Б), напрямую нормально (код $BD_CODE, $BD_SIZE Б)"
+	done
+	# 2) хосты в тоннеле по явному списку владельца: бан пишем в журнал, но НЕ переучиваем (правило владельца)
+	for cand in $(ban_cands "$BANO"); do
+		[ "$probe" -ge "$BAN_MAX_PROBES" ] && break
+		rest=${cand#*|}; d=${rest%%|*}; host=${rest#*|}
+		[ -n "$d" ] && [ -n "$host" ] || continue
+		has "$BANQ" "$d" && continue
+		has "$STATE" "$d" && continue
+		# только домен, который владелец сам загнал в тоннель (user-tunnel) — иначе это не его выбор
+		dre=$(echo "$d" | sed 's/[.]/\\./g')
+		grep -qE "\"([a-z0-9-]+\.)*$dre\"" "$USER_TUNNEL" 2>/dev/null || continue
+		ban_probe "$host" || continue
+		probe=$(( probe + 1 ))
+		ver=$(ban_verdict "$host")
+		echo "$d|$(( t + BAN_NEG_TTL ))" >> "$BANQ"
+		[ "$ver" = "ban" ] || continue
+		once "banown$d" "$d: через тоннель бан, но домен в тоннеле по выбору владельца — не трогаем, сообщаем (хост $host)"
+	done
+	return 0
+}
+evaluate() { GOVDEG=""; prune_common; awk -F'|' -v t="$(now)" '$2 > t' "$USCAN" > "$USCAN.n" 2>/dev/null && mv "$USCAN.n" "$USCAN"; tcp_scan; decide tun; decide dir; masks; }
+
+# =============================== UDP ===============================
+# точное совпадение первого поля (сети и адреса с точками — не регулярка)
+has() { [ -f "$1" ] && awk -F'|' -v n="$2" '$1 == n { f = 1 } END { exit !f }' "$1"; }
+field() { [ -f "$1" ] && awk -F'|' -v n="$2" -v k="$3" '$1 == n { print $k; exit }' "$1"; }
+drop() { [ -f "$1" ] || return 0; awk -F'|' -v n="$2" '$1 != n' "$1" > "$1.n"; mv "$1.n" "$1"; }
+ustate_put() { drop "$USTATE" "$1"; echo "$2" >> "$USTATE"; }
+
+lan_prefix() {  # "192.168.1." из адреса br-lan (LAN_PREFIX перекрывает — тесты)
+	if [ -n "${LAN_PREFIX:-}" ]; then echo "$LAN_PREFIX"; return; fi
+	ip -4 addr show br-lan 2>/dev/null | awk '/inet / { split($2, a, "/"); split(a[1], o, "."); print o[1] "." o[2] "." o[3] "."; exit }'
+}
+
+# rule-set learned-tunnel-ip из USTATE (испытание + выученные). Тот же путь, что у доменов: проверка
+# компиляцией, атомарный mv, sing-box перечитывает без рестарта. Пустой список ядро не примет — заглушка.
+write_ruleset_ip() {
+	local tmp="$RS_IP.new" nets
+	nets=$(cut -d'|' -f1 "$USTATE" 2>/dev/null | sort -u | awk 'NF { printf "%s\"%s\"", (n++ ? ",\n    " : ""), $0 }')
+	[ -n "$nets" ] || nets='"192.0.2.255/32"'
+	mkdir -p "$(dirname "$RS_IP")"
+	printf '{\n  "version": 3,\n  "rules": [\n   {\n    "ip_cidr": [\n    %s\n    ]\n   }\n  ]\n}\n' "$nets" > "$tmp"
+	if ! "$(sb_bin)" rule-set compile --output "$RUN/check-ip.srs" "$tmp" >/dev/null 2>&1; then
+		rm -f "$tmp" "$RUN/check-ip.srs"; log "ОШИБКА: learned-tunnel-ip не прошёл проверку компиляцией — список не тронут"; return 1
+	fi
+	rm -f "$RUN/check-ip.srs"
+	mv "$tmp" "$RS_IP"
+}
+
+# голоса и проверка испытаний по UDP-записям этого опроса ($RUN/uflows из poll_once:
+# путь|сеть/24|id|dst|источник|порт|возраст|отправлено|получено)
+udp_poll() {
+	local t path net id dst src port age up dl st lp
+	t=$(now); lp=$(lan_prefix)
+	touch "$UCAND" "$UPROB" "$UNEG" "$USCAN"; [ -f "$USTATE" ] || : > "$USTATE"
+	[ -s "$RUN/uflows" ] || return 0
+	while IFS='|' read -r path net id dst src port age up dl; do
+		[ -n "$net" ] || continue
+		st=$(field "$USTATE" "$net" 3)
+		if [ "$path" = "dir" ]; then
+			[ -z "$st" ] || continue                                   # уже уведена
+			[ -n "$lp" ] && case "$src" in "$lp"*) ;; *) continue ;; esac   # только клиенты LAN
+			[ "$port" -ge "$U_MIN_PORT" ] && [ "$age" -ge "$U_AGE" ] && [ "$up" -ge "$U_MIN_UP" ] || continue
+			[ "$dl" -le "$U_MAX_DL" ] && [ $(( dl * 10 )) -le "$up" ] || continue
+			has "$UNEG" "$net" && continue
+			has "$USCAN" "$src" && continue
+			grep -qF "|$id|" "$UCAND" || echo "$t|$net|$id|$dst|$src" >> "$UCAND"
+		else
+			[ -n "$st" ] || continue                                   # статические списки — не наши
+			if [ "$dl" -ge "$U_OK_DL" ] && [ $(( dl * 5 )) -ge "$up" ]; then
+				udp_mark_ok "$net" "$st" "$t" "$up" "$dl"
+			elif [ "$st" = "probation" ] && [ "$age" -ge "$U_AGE" ] && [ "$up" -ge "$U_MIN_UP" ] && [ "$dl" -le "$U_MAX_DL" ]; then
+				grep -qxF "$net|$id" "$UPROB" || echo "$net|$id" >> "$UPROB"
+			fi
+		fi
+	done < "$RUN/uflows"
+	awk -F'|' -v t="$t" -v w="$CAND_WINDOW" '$1 > t - w' "$UCAND" > "$UCAND.n"; mv "$UCAND.n" "$UCAND"
+}
+
+udp_mark_ok() {  # сеть статус now отправлено получено — живой поток ЧЕРЕЗ тоннель
+	local net="$1" st="$2" t="$3" lt lok
+	lt=$(field "$USTATE" "$net" 2); lok=$(field "$USTATE" "$net" 5)
+	if [ "$st" = "probation" ]; then
+		ustate_put "$net" "$net|$lt|learned|0|$t"
+		drop "$UPROB" "$net"
+		log "UDP $net выучена: через тоннель ожил (получено $5 Б на $4 отправленных) — остаётся в тоннеле"
+	elif [ $(( t - ${lok:-0} )) -ge 3600 ]; then
+		ustate_put "$net" "$net|$lt|learned|0|$t"                      # на флеш — не чаще раза в час
+	fi
+}
+
+udp_evaluate() {
+	local t net n ips why ttl cnt changed=0 s
+	t=$(now); touch "$UNEG" "$UCAND" "$UPROB" "$USCAN"; [ -f "$USTATE" ] || : > "$USTATE"
+	awk -F'|' -v t="$t" '$2 > t' "$UNEG" > "$UNEG.n"; mv "$UNEG.n" "$UNEG"
+	awk -F'|' -v t="$t" '$2 > t' "$USCAN" > "$USCAN.n"; mv "$USCAN.n" "$USCAN"
+	# 0) сканер: источник с >= U_SCAN мёртвыми /24 за окно — его голоса не считаем час
+	for s in $(awk -F'|' '{ print $5 "|" $2 }' "$UCAND" | sort -u | cut -d'|' -f1 | uniq -c | awk -v k="$U_SCAN" '$1 >= k { print $2 }'); do
+		echo "$s|$(( t + 3600 ))" >> "$USCAN"
+		awk -F'|' -v s="$s" '$5 != s' "$UCAND" > "$UCAND.n"; mv "$UCAND.n" "$UCAND"
+		log "UDP: $s шлёт в >= $U_SCAN недоступных сетей сразу (похоже на сканер/перебор) — его потоки не учим 1 ч"
+	done
+	# 1) испытание истекло без живого трафика через тоннель — откат
+	for net in $(awk -F'|' -v t="$t" '$3 == "probation" && $4 <= t { print $1 }' "$USTATE"); do
+		if has "$UPROB" "$net"; then why="через тоннель тоже без ответа"; ttl=$NEG_TTL
+		else why="за испытание трафика через тоннель не было"; ttl=3600; fi
+		drop "$USTATE" "$net"; drop "$UPROB" "$net"; changed=1
+		echo "$net|$(( t + ttl ))" >> "$UNEG"
+		log "UDP $net -> снова напрямую: $why; повторно не раньше чем через $(( ttl / 60 )) мин"
+	done
+	# 2) выученные без живого трафика U_IDLE_FORGET — забыть
+	for net in $(awk -F'|' -v t="$t" -v f="$U_IDLE_FORGET" '$3 == "learned" && $5 + f <= t { print $1 }' "$USTATE"); do
+		drop "$USTATE" "$net"; changed=1
+		log "UDP $net забыта: $(( U_IDLE_FORGET / 86400 )) сут без трафика через тоннель"
+	done
+	# 3) кандидаты -> испытание
+	for net in $(cut -d'|' -f2 "$UCAND" | sort | uniq -c | awk -v h="$U_HITS" '$1 >= h { print $2 }'); do
+		has "$USTATE" "$net" && continue
+		has "$UNEG" "$net" && continue
+		ips=$(awk -F'|' -v n="$net" '$2 == n { print $4 }' "$UCAND" | sort -u | tr '\n' ' ')
+		n=$(awk -F'|' -v n="$net" '$2 == n { c++ } END { print c + 0 }' "$UCAND")
+		if [ "$(mode)" != "apply" ]; then
+			echo "$net|$(( t + NEG_TTL ))" >> "$UNEG"
+			log "PLAN увёл бы UDP $net в тоннель на испытание: $n потоков напрямую без ответа (адреса: $ips)"
+			continue
+		fi
+		cnt=0; [ -s "$USTATE" ] && cnt=$(grep -c . "$USTATE")
+		[ "$cnt" -lt "$U_MAX" ] || { once ucap "UDP: лимит $U_MAX сетей — $net не уведена"; break; }
+		tunnel_delay "$TUN_CHECK" >/dev/null || { once guard "пропуск: тоннель не отвечает"; break; }
+		ustate_put "$net" "$net|$t|probation|$(( t + U_PROBATION ))|0"; changed=1
+		awk -F'|' -v n="$net" '$2 != n' "$UCAND" > "$UCAND.n"; mv "$UCAND.n" "$UCAND"
+		log "UDP $net -> тоннель на испытание $(( U_PROBATION / 60 )) мин: $n потоков напрямую без ответа (адреса: $ips)"
+	done
+	[ "$changed" = "1" ] && ! write_ruleset_ip && log "ОШИБКА: learned-tunnel-ip не обновлён — решения этого тика в силе только на диске"
+	return 0
+}
+
+# ЛОК (09.12.2026): тяжёлая ветка (tick/evaluate) ЖДЁТ лок, а не выходит молча.
+# observe идёт каждую минуту и держит общий лок ~45 с (6 опросов с шагом 9 с) — раньше
+# tick/evaluate, стартовавшие в ту же минуту, молча выходили по «lock || exit 0»: обучение
+# стояло, маркер last-tick не обновлялся (diag health: «самообучение sb-learn: тик ≤ 11 мин»).
+# Теперь тяжёлая ветка ждёт освобождения до LOCK_WAIT с и сдаётся с записью в журнал (не молча).
+# Протухший лок (> LOCK_STALE с) вскрываем — значит процесс-владелец упал; свежий не трогаем.
+LOCK_WAIT="${LOCK_WAIT:-240}"      # сколько ждать чужой лок, с (тяжёлые ветки)
+LOCK_STALE="${LOCK_STALE:-180}"    # после какого возраста лок считать протухшим, с
+
+lock() {   # $1 — сколько секунд ждать чужой лок (0 = не ждать)
+	_wait="${1:-$LOCK_WAIT}"
+	_t=0
+	while :; do
+		if mkdir "$LOCK_DIR" 2>/dev/null; then
+			echo "$(now)" > "$LOCK_DIR/ts"; echo $$ > "$LOCK_DIR/pid"; return 0
+		fi
+		ts=$(cat "$LOCK_DIR/ts" 2>/dev/null || echo 0)
+		if [ $(( $(now) - ts )) -gt "$LOCK_STALE" ]; then
+			rm -rf "$LOCK_DIR"
+			mkdir "$LOCK_DIR" 2>/dev/null || return 1
+			echo "$(now)" > "$LOCK_DIR/ts"; echo $$ > "$LOCK_DIR/pid"; return 0
+		fi
+		[ "$_t" -ge "$_wait" ] && return 1
+		sleep 2
+		_t=$(( _t + 2 ))
+	done
+}
+
+lock_touch() {   # продлить «живость» лока во время долгого прогона (иначе сочтём упавшим)
+	[ -d "$LOCK_DIR" ] && echo "$(now)" > "$LOCK_DIR/ts" 2>/dev/null
+}
+
+lock_release() {   # снять лок, только если он всё ещё наш (чужой не сносим)
+	[ -d "$LOCK_DIR" ] && [ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK_DIR"
+}
+
+case "${1:-}" in
+	tick)
+		lock "$LOCK_WAIT" || { log "tick: лок занят (ждали ${LOCK_WAIT} с) — тик пропущен"; exit 0; }
+		trap 'lock_release' EXIT INT TERM
+		i=0
+		while [ "$i" -lt "$POLLS" ]; do
+			poll_once
+			udp_poll
+			i=$(( i + 1 ))
+			lock_touch
+			[ "$i" -lt "$POLLS" ] && [ "$POLL_STEP" -gt 0 ] && sleep "$POLL_STEP"
+		done
+		evaluate
+		ban_detect
+		udp_evaluate
+		now > "$RUN/last-tick"      # свежесть тика — для diag health («обучение живо»)
+		exit 0 ;;
+	observe)  # лёгкий: только снимки /connections, без evaluate
+		lock 0 || exit 0          # не ждём: тяжёлая ветка освободит лок сама (наблюдение — best effort)
+		trap 'lock_release' EXIT INT TERM
+		i=0
+		while [ "$i" -lt "$POLLS" ]; do
+			poll_once
+			udp_poll
+			i=$(( i + 1 ))
+			lock_touch
+			[ "$i" -lt "$POLLS" ] && [ "$POLL_STEP" -gt 0 ] && sleep "$POLL_STEP"
+		done
+		now > "$RUN/last-observe"
+		exit 0 ;;
+	evaluate)  # тяжёлый: только решения по накопленным наблюдениям, без опросов
+		lock "$LOCK_WAIT" || { log "evaluate: лок занят (ждали ${LOCK_WAIT} с) — решения пропущены"; exit 0; }
+		trap 'lock_release' EXIT INT TERM
+		evaluate
+		ban_detect
+		udp_evaluate
+		now > "$RUN/last-tick"
+		exit 0 ;;
+	status)
+		echo "режим: $(mode); последний тик: $(( $(now) - $(cat "$RUN/last-tick" 2>/dev/null || echo 0) )) с назад"
+		echo "TCP домены (домен | с какого момента | probation/learned/trial | до когда | ступень | хост):"
+		cat "$STATE" 2>/dev/null || echo "  —"
+		echo "TCP кандидаты «в тоннель»:"; cut -d'|' -f2 "$CAND" 2>/dev/null | sort | uniq -c || true
+		echo "«напрямую» (домен | с какого момента | статус | до когда | ступень | хост):"
+		cat "$STATE_D" 2>/dev/null || echo "  —"
+		echo "кандидаты «напрямую»:"; cut -d'|' -f2 "$CANDR" 2>/dev/null | sort | uniq -c || true
+	echo "кандидаты бана (тоннель, tunnel-default):"; cut -d'|' -f2 "$BANC" 2>/dev/null | sort | uniq -c || true
+	echo "карантин банов:"; cut -d'|' -f1 "$BANQ" 2>/dev/null || true
+
+		echo "UDP сети (сеть | когда | статус | испытание до | последний живой):"
+		cat "$USTATE" 2>/dev/null || echo "  —"
+		echo "UDP кандидаты:"; cut -d'|' -f2 "$UCAND" 2>/dev/null | sort | uniq -c || true
+		echo "игнор (сканеры):"; cut -d'|' -f1 "$USCAN" 2>/dev/null || true ;;
+	forget-udp)
+		[ -n "${2:-}" ] || { echo "usage: sb-learn forget-udp <сеть/24>" >&2; exit 2; }
+		drop "$USTATE" "$2"; write_ruleset_ip && log "UDP $2 забыта вручную" ;;
+	ab)   # ручная A/B-проверка хоста: sb-learn ab <хост> (ничего не учит)
+		[ -n "${2:-}" ] || { echo "usage: sb-learn ab <хост> [IP]" >&2; exit 2; }
+		guards_ok || { echo "guard: канал или тоннель не отвечает"; exit 1; }
+		echo "$2${3:+ ($3)}: напрямую $(probe "$2" direct "${3:-}"), тоннель $(probe "$2" tunnel) (нода селектора: $(curl -s -m 3 "$API/proxies/$TUN_SELECTOR" | sed -n 's/.*"now": *"\([^"]*\)".*/\1/p'))" ;;
+	forget)
+		[ -n "${2:-}" ] || { echo "usage: sb-learn forget <домен>" >&2; exit 2; }
+		drop "$STATE" "$2"; drop "$STATE_D" "$2"
+		write_ruleset && write_ruleset_d && log "$2 забыт вручную" ;;
+	*) echo "usage: sb-learn tick | observe | evaluate | status | ab <хост> | forget <домен> | forget-udp <сеть/24>" >&2; exit 2 ;;
+esac

@@ -1,0 +1,3 @@
+#!/bin/sh
+# мок ping: код возврата из $SBFALL_PING_RC (0 = канал ок)
+exit "${SBFALL_PING_RC:-0}"

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Мок netstat: redir-in слушает :7878 (ватчдог, раздел 2)
+echo "tcp        0      0 0.0.0.0:7878            0.0.0.0:*               LISTEN"
+exit 0

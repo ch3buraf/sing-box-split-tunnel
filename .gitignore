@@ -1,0 +1,32 @@
+# локальное состояние и секреты — НИКОГДА не коммитить
+.work/
+__pycache__/
+*.pyc
+
+# подписки, ключи нод, hwid, креды моста
+out/*
+!out/FINAL/
+out/FINAL/*
+!out/FINAL/ax3000-config.json
+!out/FINAL/rulesets/
+out/FINAL/rulesets/*
+!out/FINAL/rulesets/user-tunnel.json
+!out/FINAL/rulesets/user-direct.json
+!out/FINAL/rulesets/ads-allow.json
+!out/FINAL/rulesets/learned-direct.json
+!out/FINAL/rulesets/learned-tunnel.json
+!out/FINAL/rulesets/learned-tunnel-ip.json
+!out/FINAL/rulesets/tunnel-default.json
+!out/FINAL/rulesets/zapret-direct.json
+
+# результаты add-subscription.py (живые ключи нод)
+out/*/
+
+# бэкапы
+*.bak-*
+*.tgz
+
+# бинари сборки
+out/sing-box-*/
+out/zapret-tpws-*/
+out/xray-*/

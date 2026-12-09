@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+if [ -n "$MOCK_CHANNEL_BAD" ]; then
+  echo "3 packets transmitted, 0 packets received, 100% packet loss"
+else
+  echo "3 packets transmitted, 3 packets received, 0% packet loss"
+  echo "round-trip min/avg/max = 0.779/0.873/0.978 ms"
+fi

@@ -1,0 +1,621 @@
+#!/bin/sh
+# /opt/etc/sb-fallback — «рефлекс запасного перехода в тоннель» (устойчив к флапанью).
+# Роутер переходит на раздельную схему: в тоннель — только заблокированное (по спискам),
+# остальное напрямую. Списки отстают: сайт блокируют раньше, чем он попадает в список.
+# Скрипт опрашивает (раз в LOG_POLL с) ошибки ПРЯМОГО набора sing-box (outbound/direct: i/o timeout,
+# connection refused, network is unreachable) и после ПОДТВЕРЖДЕНИЯ кладёт адрес
+# в nft-множество tunnel_ips -> правило в начале цепочки pre редиректит его на :7879
+# (вход sing-box с принудительной маршрутизацией в тоннель). БЕЗ рестарта sing-box.
+#
+# УСТОЙЧИВОСТЬ К ФЛАПАНЬЮ:
+#  1) Подтверждение: учим адрес только после ДВУХ сбоев прямого набора одного IP
+#     в пределах STRIKE_WINDOW=120с (одиночный сбой = флапающий сайт, не повод).
+#  2) Контрольная проба напрямую (TCP через curl с bind на WAN): если IP отвечает
+#     (rc 0/35/56/60) — сбой был разовым, НЕ учим, счётчик сбрасываем.
+#  3) Лестница само-забывания: 1-е попадание T_FIRST=300с, 2-е 1800с, 3-е+ 21600с.
+#     Ложная тревога просто истечёт из множества.
+#  4) Ошибки нод тоннеля (vless/socks outbound) игнорируются целиком — рефлекс
+#     смотрит ТОЛЬКО на прямой путь, никаких пауз из-за состояния тоннеля.
+#  5) Канал-guard: ping шлюза + контрольный http://ya.ru/ напрямую; не отвечает
+#     хоть один — канал флапает, не учим («пропуск: канал»).
+# Исключения: приватные/RU-сети, IP самих нод. Rate-limit: <=15 добавлений за 10 мин (ШТОРМ).
+#
+# ПАМЯТЬ О ДОМЕНАХ (07.12): рефлекс учит IP, а у CDN и зеркал адреса ротируются — после смены
+# зеркала всё начинается заново, а состояние в /tmp после ребута пусто. Теперь при сбое снимается
+# ДОМЕН из clash /connections и пишется в /etc/sing-box/auto-tunnel/hosts.tsv (флеш, переживает
+# ребут). Знакомый домен уходит в тоннель с ПЕРВОГО сбоя и без отмены из-за удачной контрольной
+# пробы (провайдер флапает, а не блокирует насовсем), но только если хост отвечает через тоннель.
+# Забыть: sb-fallback forget <домен|IP>.
+# Тест на ПК: SBFALLBACK_TEST=1 + моки nft/logread/ping/ip/curl (tests/fallback-mock/bin/).
+
+# --- конфиг (перекрывается env — нужно тестам) ---
+NFT_TABLE="${NFT_TABLE:-vpnredir}"
+NFT_CHAIN="${NFT_CHAIN:-pre}"
+NFT_SET="${NFT_SET:-tunnel_ips}"
+FORCED_PORT="${FORCED_PORT:-7879}"
+LAN_IF="${LAN_IF:-br-lan}"
+T_FIRST="${T_FIRST:-300}"       # 1-е подтверждённое попадание, сек
+T_SECOND="${T_SECOND:-1800}"    # повторное, сек
+T_THIRD="${T_THIRD:-21600}"     # третье и далее, сек (6ч — блокировка стабильна)
+STRIKE_WINDOW=120               # два сбоя в пределах этого окна = подтверждение
+TICK_EVERY=300                  # период self-check ensure_nft, сек
+TICK_STEP="${TICK_STEP:-15}"    # шаг тикера: свежесть лока (LOCK_STALE=60с — ts должен
+                                # обновляться ГОРАЗДО чаще, чем раз в TICK_EVERY)
+MAX_ADDS=15                     # rate-limit: не более стольких добавлений за окно
+MAX_WINDOW=600                  # окно rate-limit, сек
+STORM_PAUSE="${STORM_PAUSE:-300}"  # пауза при ШТОРМе (в тестах = 0)
+LOCK_STALE=60                   # лок протух, если старше, сек
+CHECK_URL="${CHECK_URL:-http://ya.ru/}"  # контрольный сайт для канал-guard
+PROBE_TIMEOUT=4                 # сек, контрольная проба IP
+LOG_POLL="${LOG_POLL:-5}"       # опрос буфера logread, с (вместо logread -f — см. cmd_daemon)
+LOG_TAIL=400                    # сколько последних строк буфера смотреть за опрос
+LOG_TIMEOUT="${LOG_TIMEOUT:-10}" # сек на ОДНО чтение буфера (02.12: busybox logread отдаёт EOF
+                                # ОДИН раз — при потоке записей демон проскакивает этот момент
+                                # и читает «в хвост» ВЕЧНО: конвейер вис, poll.ts стоял 100+ мин)
+BATCH="${BATCH:-20}"            # сколько СВЕЖИХ строк обрабатывать за цикл (остальное — шум потока)
+
+# --- память о доменах (07.12) ---
+PERSIST_MAX_DAYS="${PERSIST_MAX_DAYS:-30}"      # записи старше — мусор
+PERSIST_MAX_LINES="${PERSIST_MAX_LINES:-300}"   # потолок файла
+CLASH_API="${CLASH_API:-http://127.0.0.1:9090}"
+TUNNEL_SELECTOR="${TUNNEL_SELECTOR:-proxy}"
+TUNNEL_PROBE_TIMEOUT="${TUNNEL_PROBE_TIMEOUT:-9}"
+HOSTLOOKUP="${HOSTLOOKUP:-1}"                   # 0 — не снимать домен (тесты)
+
+if [ "${SBFALLBACK_TEST:-0}" = "1" ]; then
+	# песочница: не трогаем ни реальный лог, ни реальный /tmp-стейт
+	# (BASE перекрывается тестами — уникальная песочница на прогон, наложения не страшны)
+	BASE="${SBFALL_BASE:-/tmp/sbfallback-test}"
+	LOG="${SBFALL_LOG:-$BASE/subhub.log}"
+	RU_CIDRS="${SBFALL_RU_CIDRS:-$BASE/ru-cidrs.txt}"
+	NODE_CONF="${SBFALL_NODE_CONF:-$BASE/config.json}"
+	LOCK_DIR="$BASE/sb-fallback.lock"
+	# мок logread: HANG=1 — «живой» лог (опрос в цикле), иначе один проход и выход
+	[ "${SBFALL_LOGREAD_HANG:-0}" = "1" ] && POLL_ONCE="${POLL_ONCE:-0}" || POLL_ONCE="${POLL_ONCE:-1}"
+else
+	POLL_ONCE=0
+	BASE=/tmp/sb-fallback
+	LOG=/opt/var/log/subhub/subhub.log   # тот же лог, что у ватчдога (тег [FALLBACK])
+	RU_CIDRS=/etc/sing-box/rulesets/ru-cidrs.txt
+	NODE_CONF=/etc/sing-box/config.json
+	LOCK_DIR=/tmp/sb-fallback.lock
+fi
+# каталог памяти о доменах: в бою — флеш, в тестах — песочница
+if [ "${SBFALLBACK_TEST:-0}" = "1" ]; then
+	PERSIST_DIR="${SBFALL_PERSIST_DIR:-$BASE/persist}"
+	HOSTLOOKUP="${HOSTLOOKUP:-0}"
+else
+	PERSIST_DIR="${PERSIST_DIR:-/etc/sing-box/auto-tunnel}"
+fi
+PERSIST_FILE="$PERSIST_DIR/hosts.tsv"
+ADDS_DIR="$BASE/adds"            # метки времени добавлений (rate-limit)
+MARK="$BASE/log.mark"             # последняя обработанная строка лога
+STRIKES_DIR="$BASE/strikes"      # счётчики сбоев: <IP> (число), <IP>.hits (сколько раз учили)
+STORM_FLAG="$BASE/storm"         # чтобы ШТОРМ писал ОДНУ строку, а не спам
+RU_WARN_FLAG="$BASE/ru-warned"   # предупреждение про отсутствие ru-cidrs — один раз
+TAG="[FALLBACK]"
+
+# 05.12: каталог состояния создаём САМИ при любом запуске. После ребута tmpfs пуст, и без $BASE
+# молча не пишутся poll.ts, log.mark, strikes, adds и флаг ru-warned: демон жив, лок держит,
+# но рефлекс слеп, health красный, а предупреждение про ru-cidrs спамит каждые 5 с
+# (найдено на роутере 05.12: /tmp/sb-fallback не существовал, /tmp/sb-fallback.lock был).
+mkdir -p "$BASE" "$ADDS_DIR" "$STRIKES_DIR" 2>/dev/null
+
+log() {
+	mkdir -p "$(dirname "$LOG")"
+	echo "$(date '+%b %d %H:%M:%S') $TAG $*" >> "$LOG"
+}
+
+now() { date +%s; }
+
+wan_ip() {
+	# bind-адрес для честных проб с роутера (железное правило №5: без bind уйдёт в tun10)
+	ip -4 route show default 2>/dev/null | grep -o 'src [0-9.]*' | awk '{ print $2 }' | head -n 1
+}
+
+# --- nft: идемпотентная установка множества и правила ---
+ensure_nft() {
+	# таблицу/цепочку САМИ не создаём — их делает rc.local; нет их = конфигурация сломана
+	if ! nft list table ip "$NFT_TABLE" >/dev/null 2>&1; then
+		log "CRIT: нет таблицы $NFT_TABLE (создаёт rc.local) — выхожу"
+		return 1
+	fi
+	if ! nft list chain ip "$NFT_TABLE" "$NFT_CHAIN" >/dev/null 2>&1; then
+		log "CRIT: нет цепочки $NFT_TABLE/$NFT_CHAIN — выхожу"
+		return 1
+	fi
+	# множество с таймаутами — само забывает протухшие адреса
+	if ! nft list set ip "$NFT_TABLE" "$NFT_SET" >/dev/null 2>&1; then
+		nft add set ip "$NFT_TABLE" "$NFT_SET" '{ type ipv4_addr; flags timeout; }' \
+			&& log "создано множество $NFT_SET"
+	fi
+	# правило вставляем в НАЧАЛО цепочки: адреса из множества должны бить раньше общего редиректа
+	if ! nft list chain ip "$NFT_TABLE" "$NFT_CHAIN" 2>/dev/null | grep -q "@$NFT_SET"; then
+		nft insert rule ip "$NFT_TABLE" "$NFT_CHAIN" \
+			"iifname \"$LAN_IF\" meta l4proto tcp ip daddr @$NFT_SET redirect to :$FORCED_PORT" \
+			&& log "вставлено правило @$NFT_SET -> :$FORCED_PORT"
+	fi
+	return 0
+}
+
+# --- проверки адреса ---
+is_ipv4() {
+	printf '%s' "$1" | awk -F. '
+		{ if (NF != 4) exit 1
+		  for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit 1
+		  exit 0 }'
+}
+
+is_private() {
+	# 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.168/16, 224/4+, 240/4
+	printf '%s' "$1" | awk -F. '
+		{ o1 = $1 + 0; o2 = $2 + 0
+		  if (o1 == 0 || o1 == 10 || o1 == 127) exit 0
+		  if (o1 == 100 && o2 >= 64 && o2 <= 127) exit 0
+		  if (o1 == 169 && o2 == 254) exit 0
+		  if (o1 == 172 && o2 >= 16 && o2 <= 31) exit 0
+		  if (o1 == 192 && o2 == 168) exit 0
+		  if (o1 >= 224) exit 0
+		  exit 1 }'
+}
+
+# IP-сервера нод из конфига (домены НЕ резолвим — дорого и не надо: их ловит DNS-слой)
+is_node_ip() {
+	[ -f "$NODE_CONF" ] || return 1
+	grep -o '"server"[ ]*:[ ]*"[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}"' "$NODE_CONF" 2>/dev/null \
+		| grep -q "\"$1\""
+}
+
+ru_warn_once() {
+	[ -f "$RU_WARN_FLAG" ] && return 0
+	log "предупреждение: $RU_CIDRS отсутствует — RU-проверка пропускается"
+	: > "$RU_WARN_FLAG"
+}
+
+# принадлежит ли IP российской сети (целочисленная арифметика в awk; числа < 2^53 — точно)
+is_ru() {
+	[ -f "$RU_CIDRS" ] || { ru_warn_once; return 1; }
+	printf '%s' "$1" | awk -v ip="$1" -v f="$RU_CIDRS" '
+		function ip2i(s, a, n) {
+			n = split(s, a, ".")
+			if (n != 4) return -1
+			return (a[1] * 16777216) + (a[2] * 65536) + (a[3] * 256) + (a[4] + 0)
+		}
+		BEGIN {
+			i = ip2i(ip)
+			if (i < 0) exit 1
+			while ((getline line < f) > 0) {
+				sub(/\r$/, "", line)
+				if (line == "" || line ~ /^#/) continue
+				sl = index(line, "/")
+				if (sl > 0) { b = substr(line, 1, sl - 1); m = substr(line, sl + 1) + 0 }
+				else        { b = line; m = 32 }
+				if (m < 0 || m > 32) continue
+				base = ip2i(b)
+				size = 2 ^ (32 - m)   # double: точно до 2^53, 2^32 хватает
+				if (i >= base && i < base + size) { found = 1; break }
+			}
+			close(f)
+			exit found ? 0 : 1
+		}'
+}
+
+channel_ok() {
+	# канал-guard: ping шлюза + контрольный сайт напрямую. Флап канала — не блокировка адреса.
+	local gw w
+	gw=$(ip -4 route show default 2>/dev/null | awk 'NR == 1 { print $3; exit }')
+	[ -n "$gw" ] || return 1
+	ping -c1 -W1 "$gw" >/dev/null 2>&1 || return 1
+	w=$(wan_ip)
+	[ -n "$w" ] || return 1
+	curl -s -o /dev/null --interface "$w" -m 5 "$CHECK_URL" >/dev/null 2>&1
+}
+
+# счётчик сбоев прямого набора одного IP: подтверждение = 2 сбоя в пределах STRIKE_WINDOW
+strikes_add() {  # $1=IP -> 0 если подтверждено (>=2 в окне), 1 если пока одиночный
+	local ip="$1" t f c ts
+	t=$(now)
+	f="$STRIKES_DIR/$ip"
+	mkdir -p "$STRIKES_DIR"
+	c=0
+	if [ -f "$f" ]; then
+		read -r c ts < "$f" 2>/dev/null || { c=0; ts=0; }
+		# история старше окна не считается: счётчик начинаем заново
+		if [ $(( t - ts )) -gt $STRIKE_WINDOW ]; then c=0; fi
+	fi
+	c=$(( c + 1 ))
+	echo "$c $t" > "$f"
+	[ "$c" -ge 2 ]
+}
+
+strikes_reset() { rm -f "$STRIKES_DIR/$1"; }
+
+# посев при старте демона: хвост СТАРОГО лога даёт ОДИН виртуальный сбой и НИЧЕГО
+# не учит (старым ошибкам нельзя ставить метку «сейчас» — иначе каждый рестарт
+# повторно «учил» адрес и задирал лестницу сроков). Существующий счётчик не надуваем.
+seed_strike() {
+	local f="$STRIKES_DIR/$1"
+	[ -f "$f" ] && return 0
+	mkdir -p "$STRIKES_DIR"
+	echo "1 $(now)" > "$f"
+}
+
+# сколько раз адрес уже уводили в тоннель -> срок по лестнице.
+# Раздельно: peek (срок БЕЗ наращивания) и bump (наращивание) — счётчик попаданий
+# растёт ТОЛЬКО после успешного nft add element (иначе неудачный add сжигал попадание
+# и лестница не задиралась... наоборот — сбрасывалась; главное: состояние не врёт).
+ladder_peek() {
+	local ip="$1" hits=0
+	[ -f "$STRIKES_DIR/$ip.hits" ] && read -r hits < "$STRIKES_DIR/$ip.hits" 2>/dev/null
+	hits=$(( hits + 1 ))
+	if [ "$hits" -le 1 ]; then echo "$T_FIRST"
+	elif [ "$hits" = "2" ]; then echo "$T_SECOND"
+	else echo "$T_THIRD"; fi
+}
+
+ladder_bump() {
+	local ip="$1" hits=0
+	mkdir -p "$STRIKES_DIR"
+	[ -f "$STRIKES_DIR/$ip.hits" ] && read -r hits < "$STRIKES_DIR/$ip.hits" 2>/dev/null
+	echo $(( hits + 1 )) > "$STRIKES_DIR/$ip.hits"
+}
+
+# контрольная проба IP напрямую (одна TCP-попытка, bind на WAN):
+# rc 28/7 = по-прежнему не отвечает (учим); 0/35/56/60 = соединение устанавливается (НЕ учим)
+probe_direct_dead() {
+	local ip="$1" w rc
+	w=$(wan_ip)
+	[ -n "$w" ] || return 1   # нет WAN — проба невозможна, НЕ учим (комментарий и код должны совпадать)
+	curl -s -o /dev/null --interface "$w" -m "$PROBE_TIMEOUT" "https://$ip/" >/dev/null 2>&1
+	rc=$?
+	if [ "$rc" = "28" ] || [ "$rc" = "7" ]; then return 0; fi
+	return 1
+}
+
+rate_limit_ok() {
+	mkdir -p "$ADDS_DIR"
+	local t f cnt ts seq
+	t=$(now)
+	for f in "$ADDS_DIR"/*; do
+		[ -f "$f" ] || continue
+		# имя метки теперь "секунды.PID.счётчик" — берём только секунды
+		ts=${f##*/}; ts=${ts%%.*}
+		[ $(( t - ts )) -gt $MAX_WINDOW ] && rm -f "$f"
+	done
+	cnt=$(ls "$ADDS_DIR" 2>/dev/null | wc -l)
+	if [ "$cnt" -ge "$MAX_ADDS" ]; then
+		# ШТОРМ: логируем ОДНУ строку на событие (флаг живёт не дольше окна)
+		if [ ! -f "$STORM_FLAG" ] || [ $(( t - $(cat "$STORM_FLAG") )) -gt $MAX_WINDOW ]; then
+			log "ШТОРМ: >=$MAX_ADDS добавлений за ${MAX_WINDOW}с — добавления приостановлены до опустошения окна"
+			echo "$t" > "$STORM_FLAG"
+		fi
+		# БЕЗ sleep: пауза жила ВНУТРИ конвейера while-handle (cmd_daemon) и при
+		# непрерывном шторме не давала очереди опустошить — poll.ts стоял, демон
+		# «глох» целиком, крон не рестартовал (правило 39, 01.12: слеп с 18:40).
+		# Отказ вместо паузы: очередь опустошается, poll.ts тикает, окно 600с
+		# само разморозит добавления. STORM_PAUSE остаётся в конфиге для тестов.
+		return 1
+	fi
+	# уникальное имя: секунды.PID.счётчик. Метки в ОДНУ секунду не затирают друг друга
+	# ($RANDOM в busybox не гарантирован; счётчик в dot-файле — ls его не показывает
+	# и в лимит он не попадает).
+	seq=$(cat "$ADDS_DIR/.seq" 2>/dev/null || echo 0)
+	seq=$(( seq + 1 ))
+	echo "$seq" > "$ADDS_DIR/.seq"
+	: > "$ADDS_DIR/$t.$$.$seq"
+	return 0
+}
+
+# --- память о доменах (07.12): IP ротируются у CDN, домен — нет ---
+persist_init() { mkdir -p "$PERSIST_DIR" 2>/dev/null; }
+
+persist_known() {  # $1=домен -> 0, если запись есть и не старше PERSIST_MAX_DAYS
+	[ -n "$1" ] || return 1
+	[ -f "$PERSIST_FILE" ] || return 1
+	local t now_ts
+	now_ts=$(now)
+	t=$(awk -F'|' -v d="$1" '$1 == d { print $3; exit }' "$PERSIST_FILE" 2>/dev/null)
+	[ -n "$t" ] || return 1
+	[ $(( now_ts - t )) -le $(( PERSIST_MAX_DAYS * 86400 )) ] || return 1
+	return 0
+}
+
+persist_remember() {  # $1=домен $2=IP $3=причина
+	[ -n "$1" ] || return 0
+	persist_init
+	local t tmp keep
+	t=$(now)
+	tmp="$PERSIST_FILE.tmp"
+	: > "$tmp"
+	[ -f "$PERSIST_FILE" ] && awk -F'|' -v d="$1" '$1 != d' "$PERSIST_FILE" > "$tmp" 2>/dev/null
+	printf '%s|%s|%s|%s\n' "$1" "$2" "$t" "$3" >> "$tmp"
+	keep="$PERSIST_FILE.keep"
+	awk -F'|' -v lim=$(( PERSIST_MAX_DAYS * 86400 )) -v n="$t" 'NF >= 3 && ($3 + lim) >= n' "$tmp" > "$keep" 2>/dev/null
+	tail -n "$PERSIST_MAX_LINES" "$keep" > "$PERSIST_FILE" 2>/dev/null || cp "$tmp" "$PERSIST_FILE"
+	rm -f "$tmp" "$keep"
+}
+
+persist_forget() {  # $1=домен|IP
+	[ -f "$PERSIST_FILE" ] || return 0
+	local tmp="$PERSIST_FILE.tmp"
+	awk -F'|' -v k="$1" '$1 != k && $2 != k' "$PERSIST_FILE" > "$tmp" 2>/dev/null
+	mv "$tmp" "$PERSIST_FILE"
+}
+
+persist_list() {
+	[ -f "$PERSIST_FILE" ] || { echo "память пуста"; return 0; }
+	awk -F'|' 'NF >= 3 { printf "%s  %s  %s  %s\n", $1, $2, $3, $4 }' "$PERSIST_FILE"
+	echo "всего: $(awk 'NF { n++ } END { print n + 0 }' "$PERSIST_FILE")"
+}
+
+# домен для IP: из снимка clash /connections (в тестах — из файла SBFALL_CONN_FILE)
+host_of_ip() {  # $1=IP -> домен или пусто
+	[ "$HOSTLOOKUP" = "1" ] || return 1
+	local ip="$1" out
+	if [ -n "${SBFALL_CONN_FILE:-}" ]; then
+		out=$(cat "$SBFALL_CONN_FILE" 2>/dev/null)
+	else
+		out=$(curl -s -m 3 "$CLASH_API/connections" 2>/dev/null)
+	fi
+	[ -n "$out" ] || return 1
+	printf '%s' "$out" | tr '}' '\n' \
+		| grep -F "\"destinationIP\":\"$ip\"" \
+		| sed -n 's/.*"host":"\([^"]*\)".*/\1/p' \
+		| head -n 1 \
+		| awk 'NF && $0 !~ /^[0-9.]+$/ { print; exit }'
+}
+
+# отвечает ли хост через текущую ноду селектора (в тестах — SBFALL_TUNNEL_RC)
+tunnel_ok() {  # $1=URL
+	if [ -n "${SBFALL_TUNNEL_RC:-}" ]; then
+		[ "$SBFALL_TUNNEL_RC" = "0" ] && return 0
+		return 1
+	fi
+	local u r
+	u=$(printf '%s' "$1" | sed 's/:/%3A/g; s#/#%2F#g')
+	r=$(curl -s -m $(( TUNNEL_PROBE_TIMEOUT + 3 )) \
+		"$CLASH_API/proxies/$TUNNEL_SELECTOR/delay?url=$u&timeout=$(( TUNNEL_PROBE_TIMEOUT * 1000 ))" 2>/dev/null)
+	case "$r" in *'"delay":'*) return 0 ;; esac
+	return 1
+}
+
+learn() {  # $1=IP $2=причина $3=mode: ""=авто(полный цикл), "M"=вручную (без подтверждений/проб), "F"=форс (без всего)
+	ip="$1"; reason="$2"; mode="${3:-}"
+	is_ipv4 "$ip" || return 0
+	is_private "$ip" && return 0
+	if [ "$mode" != "F" ]; then
+		is_node_ip "$ip" && return 0
+		is_ru "$ip" && return 0
+	fi
+	dom=""; known=0
+	if [ "$mode" != "F" ]; then
+		dom=$(host_of_ip "$ip" 2>/dev/null)
+		[ -n "$dom" ] && persist_known "$dom" && known=1
+	fi
+	if [ "$mode" = "" ]; then
+		if [ "$known" = "1" ]; then
+			# знакомый домен: сбой повторяется — не ждём второго удара и не отменяем
+			# из-за удачной контрольной пробы (провайдер флапает, а не блокирует насовсем)
+			channel_ok || { log "пропуск: канал ($ip)"; return 0; }
+			rate_limit_ok || return 0
+			tunnel_ok "https://$dom/" || { log "пропуск: через тоннель $dom тоже не отвечает ($ip)"; return 0; }
+			log "знакомый домен $dom: $ip сразу в тоннель"
+		else
+			# ПОДТВЕРЖДЕНИЕ: одиночный сбой — не повод (флапающий сайт сам по себе)
+			if ! strikes_add "$ip"; then
+				return 0
+			fi
+			strikes_reset "$ip"
+			# КОНТРОЛЬНАЯ ПРОБА напрямую (дёшево отсекает разовый сбой ДО канал-guard'а):
+			# отвечает = сбой был разовым, счётчик сброшен; нет WAN — тоже не учим
+			if ! probe_direct_dead "$ip"; then
+				strikes_reset "$ip"
+				log "пропуск: $ip отвечает напрямую (разовый сбой)"
+				return 0
+			fi
+			# КАНАЛ-GUARD: флап канала — не блокировка
+			channel_ok || { log "пропуск: канал ($ip)"; return 0; }
+			# RATE-LIMIT
+			rate_limit_ok || return 0
+		fi
+	fi
+	T=$(ladder_peek "$ip")
+	nft add element ip "$NFT_TABLE" "$NFT_SET" "{ $ip timeout ${T}s }" || return 1
+	ladder_bump "$ip"
+	[ -n "$dom" ] && persist_remember "$dom" "$ip" "$reason"
+	log "$ip -> тоннель (${T}с; $reason)"
+}
+
+handle() {  # $1 = строка syslog от sing-box; $2 = "seed" -> только посев счётчика (старт демона)
+	local line="$1" mode="${2:-}"
+	case "$line" in
+		*outbound/direct*) ;;      # только ошибки ПРЯМОГО набора; vless/socks игнорируем целиком
+		*) return 0 ;;
+	esac
+	reason=""
+	case "$line" in
+		*"i/o timeout"*)                     reason="i/o timeout" ;;
+		*"connect: connection refused"*)     reason="connection refused" ;;
+		*"connect: network is unreachable"*) reason="network unreachable" ;;
+		*) return 0 ;;   # reset by peer и прочее — не признак блокировки
+	esac
+	# IP из "dial tcp <IP>:<port>" (цветовые ESC-коды до этого — не мешают)
+	ip=$(printf '%s\n' "$line" | sed -n 's/^.*dial tcp \([0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\):[0-9][0-9]*.*$/\1/p' | head -n 1)
+	[ -n "$ip" ] || return 0
+	if [ "$mode" = "seed" ]; then seed_strike "$ip"; return 0; fi
+	learn "$ip" "$reason"
+}
+
+# --- команды ---
+cmd_list() {
+	# жадный .* в sed съедает часть IP — сначала отрезаем "elements = {", потом матрим от начала строки
+	nft list set ip "$NFT_TABLE" "$NFT_SET" 2>/dev/null | tr ',' '\n' \
+		| sed 's/elements = {[[:space:]]*//' \
+		| sed -n 's/^[[:space:]]*\([0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\) timeout [0-9]*s expires \([0-9]*\)s.*/\1  осталось \2с/p' \
+		| sort
+	n=$(nft list set ip "$NFT_TABLE" "$NFT_SET" 2>/dev/null | tr ',' '\n' | grep -c 'timeout .* expires')
+	echo "всего: $n"
+}
+
+resolve_host() {
+	# busybox nslookup через локальный dnsmasq; IPv6-строки отсеиваем по ':'
+	nslookup "$1" 127.0.0.1 2>/dev/null | awk '/^Address: /{ print $2 }' | grep -v ':' | head -n 1
+}
+
+cmd_add() {  # <ipv4|домен> [сек] [--force]; вручную — без подтверждений/проб (человек уже решил)
+	force=0
+	arg=""; nextsec=0
+	for a in "$@"; do
+		case "$a" in
+			--force) force=1 ;;
+			*)
+				if [ "$nextsec" = "1" ]; then nextsec=0   # сек сейчас учитывается ladder'ом
+				elif [ -z "$arg" ]; then arg="$a"
+				fi ;;
+		esac
+	done
+	[ -n "$arg" ] || { echo "usage: sb-fallback add <ipv4|домен> [--force]" >&2; return 2; }
+	if is_ipv4 "$arg"; then ip="$arg"
+	else
+		ip=$(resolve_host "$arg")
+		[ -n "$ip" ] || { echo "не резолвится: $arg" >&2; return 1; }
+	fi
+	if [ "$force" = "1" ]; then mode="F"; else mode="M"; fi
+	learn "$ip" "вручную" "$mode"
+}
+
+cmd_del() {
+	rm -f "$STRIKES_DIR/$1" "$STRIKES_DIR/$1.hits" 2>/dev/null
+	nft delete element ip "$NFT_TABLE" "$NFT_SET" "{ $1 }" && echo "deleted: $1"
+}
+
+cmd_forget() {  # <домен|IP> — убрать из памяти, множества и счётчиков
+	persist_forget "$1"
+	cmd_del "$1" >/dev/null 2>&1
+	echo "забыто: $1"
+}
+
+cmd_known() { persist_list; }
+
+cmd_flush() {
+	nft flush set ip "$NFT_TABLE" "$NFT_SET" && echo "flushed"
+}
+
+cmd_check() {
+	echo "таблица $NFT_TABLE: $(nft list table ip "$NFT_TABLE" >/dev/null 2>&1 && echo есть || echo НЕТ)"
+	echo "цепочка $NFT_CHAIN: $(nft list chain ip "$NFT_TABLE" "$NFT_CHAIN" >/dev/null 2>&1 && echo есть || echo НЕТ)"
+	echo "множество $NFT_SET: $(nft list set ip "$NFT_TABLE" "$NFT_SET" >/dev/null 2>&1 && echo есть || echo НЕТ)"
+	if nft list chain ip "$NFT_TABLE" "$NFT_CHAIN" 2>/dev/null | grep -q "@$NFT_SET"; then
+		echo "правило @$NFT_SET: есть"
+	else
+		echo "правило @$NFT_SET: НЕТ"
+	fi
+	[ -f "$LOG" ] && echo "лог жив: да ($(wc -l < "$LOG") строк)" || echo "лог жив: НЕТ"
+	n=$(nft list set ip "$NFT_TABLE" "$NFT_SET" 2>/dev/null | tr ',' '\n' | grep -c 'timeout .* expires')
+	echo "в множестве: $n"
+}
+
+acquire_lock() {
+	if mkdir "$LOCK_DIR" 2>/dev/null; then
+		echo "$(now)" > "$LOCK_DIR/ts"
+		return 0
+	fi
+	# протухший лок (обрыв SSH демона) — отбираем
+	ts=$(cat "$LOCK_DIR/ts" 2>/dev/null || echo 0)
+	t=$(now)
+	if [ $(( t - ts )) -gt $LOCK_STALE ]; then
+		rm -rf "$LOCK_DIR"
+		mkdir "$LOCK_DIR" 2>/dev/null || return 1
+		echo "$t" > "$LOCK_DIR/ts"
+		return 0
+	fi
+	return 1
+}
+
+# новые строки прямого набора с прошлого опроса. Маркер — полная последняя строка (в каждой
+# строке sing-box уникальный id соединения). Маркер вытеснен из буфера — отдаём всё окно.
+# 02.12: чтение буфера syslog ПОД ТАЙМАУТОМ.
+# busybox logread отдаёт EOF ОДИН раз — когда читатель дошёл до конца буфера. Если в этот
+# момент в буфер ЛЕТЯТ новые записи (закачка -> сотни ошибок direct), демон проскакивает
+# этот момент и дальше читает «в хвост» вечно: конвейер logread|tail|awk вис, poll.ts стоял,
+# рефлекс был слеп (02.12 21:33). Читаем под таймаутом — конвейер всегда доходит до конца.
+logread_buf() {
+	if [ -n "$LOG_TIMEOUT" ] && command -v timeout >/dev/null 2>&1; then
+		timeout "$LOG_TIMEOUT" logread 2>/dev/null
+	else
+		logread 2>/dev/null
+	fi
+}
+
+new_log_lines() {
+	logread_buf | tail -n "$LOG_TAIL" | awk -v mf="$MARK" -v lim="$BATCH" '
+		BEGIN { have = ((getline m < mf) > 0); close(mf) }
+		/outbound\/direct/ { L[++n] = $0 }
+		END {
+			s = 1
+			if (have) for (i = n; i >= 1; i--) if (L[i] == m) { s = i + 1; break }
+			cnt = n - s + 1
+			# 02.12: свежих строк больше лимита -> берём ПОСЛЕДНИЕ (рефлекс работает с самыми
+			# свежими ошибками; середина потока — шум, она не критична)
+			if (lim > 0 && cnt > lim) s = n - lim + 1
+			last = 0
+			for (i = s; i <= n; i++) { print L[i]; last = i }
+			if (last > 0) { print L[last] > mf; close(mf) }
+		}'
+}
+
+cmd_daemon() {
+	acquire_lock || { echo "уже запущен ($LOCK_DIR)" >&2; exit 1; }
+	# тикер: ts лока обновляем каждые TICK_STEP (15с < LOCK_STALE=60с — иначе второй
+	# экземпляр отбирает лок у живого демона в 4/5 периода), self-check nft — раз в
+	# TICK_EVERY (правило/множество могут слететь после ребута/флапа rc.local)
+	( n=0
+	  while :; do
+		sleep "$TICK_STEP"
+		echo "$(now)" > "$LOCK_DIR/ts" 2>/dev/null
+		n=$(( n + 1 ))
+		[ $(( n % (TICK_EVERY / TICK_STEP) )) -eq 0 ] && ensure_nft >/dev/null 2>&1
+		# 28.11: счётчики сбоев старше окна — мусор в tmpfs (RAM): сотни файлов по 4 КБ. Busybox find НЕ умеет -delete (молча) — только -exec rm
+		[ $(( n % (TICK_EVERY / TICK_STEP) )) -eq 0 ] && { find "$STRIKES_DIR" -type f ! -name "*.hits" -mmin +10 -exec rm -f {} \; ; find "$STRIKES_DIR" -type f -name "*.hits" -mmin +360 -exec rm -f {} \; ; } 2>/dev/null   # .hits старше 6 ч (макс. ступень лестницы) — после неё лестница начинается заново
+	  done ) &
+	TICKER=$!
+	ensure_nft || true
+	# хвост старого лога при старте: только ПОСЕВАЕТ счётчики сбоев, НИЧЕГО не учит
+	# (см. seed_strike: раньше старые ошибки получали метку «сейчас» и лестница
+	# сроков задиралась после каждого рестарта демона)
+	logread_buf | tail -300 | while IFS= read -r line; do handle "$line" seed; done
+	# маркер «до сюда обработано» = последняя строка прямого набора на момент старта
+	rm -f "$MARK"; new_log_lines > /dev/null
+	# живой хвост — ОПРОС буфера раз в LOG_POLL с, а не `logread -f` (27.11: на Jeton
+	# `logread -f` в пайпе не отдал ни строки за 25 с при 9 новых ошибках в буфере —
+	# рефлекс был слеп с 11:07, а тикер держал лок свежим, и крон не перезапускал).
+	# Цикл в ФОНЕ + wait: TERM доходит до демона сразу; умер цикл — wait вернётся,
+	# демон выйдет, лок снимется, крон */5 поднимет новый.
+	( while :; do
+		[ "$POLL_ONCE" = "1" ] || sleep "$LOG_POLL"
+		now > "$BASE/poll.ts" 2>/dev/null   # начало цикла (даже если первая строка зависнет)
+		new_log_lines | while IFS= read -r line; do
+			handle "$line"
+			now > "$BASE/poll.ts" 2>/dev/null   # свежесть ЦИКЛА (правило 39): тик на каждой строке
+		done
+		now > "$BASE/poll.ts" 2>/dev/null
+		[ "$POLL_ONCE" = "1" ] && break
+	  done ) &
+	TAIL=$!
+	trap 'kill "$TICKER" "$TAIL" 2>/dev/null; rm -rf "$LOCK_DIR"' EXIT INT TERM
+	wait "$TAIL"
+}
+
+case "${1:-daemon}" in
+	daemon)  cmd_daemon ;;
+	handle)  handle "$2" ;;
+	list)    cmd_list ;;
+	add)     shift; cmd_add "$@" ;;
+	del)     cmd_del "$2" ;;
+	forget)  cmd_forget "$2" ;;
+	known)   cmd_known ;;
+	flush)   cmd_flush ;;
+	check)   cmd_check ;;
+	ensure)  ensure_nft ;;   # ручной self-check (ватчдог/тесты)
+	*) echo "usage: sb-fallback [daemon|handle LINE|list|add <ip|домен> [--force]|del <ip>|forget <домен|IP>|known|flush|check]" >&2; exit 2 ;;
+esac

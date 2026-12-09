@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# mock curl for sub-sync tests.
+# - fixtures: $MOCK_FIXDIR/<sub>.plain and <sub>.happ
+# - sub name = matched from URL (provb|provc|prova)
+# - MOCK_FAIL_<sub>=1        -> exit 28, no output (timeout)
+# - MOCK_HAPP_EMPTY_<sub>=1  -> happ request returns empty body rc 0
+# - MOCK_PLAIN_EMPTY_<sub>=1 -> plain request returns empty body rc 0
+# - every call logged to $MOCK_REQLOG as "sub|ua"
+set -u
+FIXDIR="${MOCK_FIXDIR:?MOCK_FIXDIR not set}"
+REQLOG="${MOCK_REQLOG:-/tmp/subsync-req.log}"
+
+url="${*: -1}"
+ua=""
+args=("$@")
+for i in "${!args[@]}"; do
+  a="${args[$i]}"
+  if [ "$a" = "-A" ]; then ua="${args[$((i + 1))]}"; fi
+  if [ "$a" = "-H" ]; then
+    h="${args[$((i + 1))]}"
+    case "$h" in User-Agent:*) ua="${h#User-Agent: }" ;; esac
+  fi
+done
+
+sub=""
+for n in provb provc prova; do
+  case "$url" in *"$n"*) sub="$n" ;; esac
+done
+if [ -z "$sub" ]; then
+  echo "mock-curl: unknown url: $url" >&2
+  exit 1
+fi
+
+printf '%s|%s\n' "$sub" "${ua:-none}" >> "$REQLOG"
+
+failvar="MOCK_FAIL_${sub}"
+if [ "${!failvar:-}" = "1" ]; then
+  exit 28
+fi
+
+kind="plain"
+case "$ua" in Happ/*) kind="happ" ;; esac
+
+if [ "$kind" = "happ" ]; then
+  ev="MOCK_HAPP_EMPTY_${sub}"
+  if [ "${!ev:-}" = "1" ]; then
+    printf ''
+    exit 0
+  fi
+  cat "$FIXDIR/$sub.happ"
+else
+  ev="MOCK_PLAIN_EMPTY_${sub}"
+  if [ "${!ev:-}" = "1" ]; then
+    printf ''
+    exit 0
+  fi
+  cat "$FIXDIR/$sub.plain"
+fi
+exit 0

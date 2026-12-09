@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# mock drill: @server [-p port] name [type]
+# $SBT/local-dead  -> все @<IP> пробы (local-direct и кандидаты) ПАДАЮТ
+# $SBT/local-dead-except <ip>... -> живы только перечисленные @IP
+# $SBT/doh-dead    -> пробы @127.0.0.1 -p 5335 (через sing-box) ПАДАЮТ
+SBT="${DNSPOOL_TEST_DIR:-/tmp/dnspool-test}"
+srv=""; for a in "$@"; do case "$a" in @*) srv="$a" ;; esac; done
+echo "$@" >> "$SBT/drill.calls"
+if [ "$srv" = "@127.0.0.1" ]; then
+  # $SBT/verify-fail: и ПОСЛЕ рестарта :5335 мёртв (новый сервер тоже дохлый) -> VERIFY FAIL
+  if [ -f "$SBT/verify-fail" ] && [ "$SBT/init.calls" -nt "$SBT/doh-dead" ]; then exit 1; fi
+  # doh-dead «лечится» рестартом, но только свежим: повторное касание doh-dead
+  # (новее последнего рестарта) = сломан снова (в жизни — умер новый сервер)
+  if [ -f "$SBT/doh-dead" ] && [ "$SBT/doh-dead" -nt "$SBT/init.calls" ]; then exit 1; fi
+  printf ';; ->>HEADER<<- opcode: QUERY, rcode: NOERROR\n'
+  printf ';; ANSWER SECTION:\ngithub.com.\t60\tIN\tA\t140.82.121.4\n'
+  exit 0
+fi
+if [ -f "$SBT/local-dead" ]; then
+  if [ -f "$SBT/local-dead-except" ]; then
+    for ip in $(cat "$SBT/local-dead-except"); do
+      [ "$srv" = "@$ip" ] && { printf ';; ->>HEADER<<- opcode: QUERY, rcode: NOERROR\nya.ru.\t60\tIN\tA\t77.88.8.8\n'; exit 0; }
+    done
+    exit 1
+  fi
+  exit 1
+fi
+printf ';; ->>HEADER<<- opcode: QUERY, rcode: NOERROR\nya.ru.\t60\tIN\tA\t77.88.8.8\n'
+exit 0

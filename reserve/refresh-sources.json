@@ -1,0 +1,386 @@
+{
+ "note": "Единый список источников для цикла пересбора резерва. Правь здесь.",
+ "raw_base": "https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+ "branches": [
+  "main",
+  "master"
+ ],
+ "sources": [
+  {
+   "repo": "igareck/vpn-configs-for-russia",
+   "path": "BLACK_SS+All_RUS.txt"
+  },
+  {
+   "repo": "igareck/vpn-configs-for-russia",
+   "path": "BLACK_SS_WEAK_DPI_RUS.txt"
+  },
+  {
+   "repo": "igareck/vpn-configs-for-russia",
+   "path": "BLACK_VLESS_RUS.txt"
+  },
+  {
+   "repo": "igareck/vpn-configs-for-russia",
+   "path": "BLACK_VLESS_RUS_mobile.txt"
+  },
+  {
+   "repo": "igareck/vpn-configs-for-russia",
+   "path": "Vless-Reality-White-Lists-Rus-Mobile.txt"
+  },
+  {
+   "repo": "igareck/vpn-configs-for-russia",
+   "path": "WHITE-CIDR-RU-all.txt"
+  },
+  {
+   "repo": "igareck/vpn-configs-for-russia",
+   "path": "WHITE-CIDR-RU-checked.txt"
+  },
+  {
+   "repo": "55prosek-lgtm/vpn_config_for_russia",
+   "path": "blacklist.txt"
+  },
+  {
+   "repo": "55prosek-lgtm/vpn_config_for_russia",
+   "path": "whitelist.txt"
+  },
+  {
+   "repo": "Aaaclashv2raysingfreevpn/vpn-configs-for-russia",
+   "path": "BLACK_SS+All_RUS.txt"
+  },
+  {
+   "repo": "Aaaclashv2raysingfreevpn/vpn-configs-for-russia",
+   "path": "BLACK_SS_WEAK_DPI_RUS.txt"
+  },
+  {
+   "repo": "Aaaclashv2raysingfreevpn/vpn-configs-for-russia",
+   "path": "BLACK_VLESS_RUS.txt"
+  },
+  {
+   "repo": "Aaaclashv2raysingfreevpn/vpn-configs-for-russia",
+   "path": "BLACK_VLESS_RUS_mobile.txt"
+  },
+  {
+   "repo": "Aaaclashv2raysingfreevpn/vpn-configs-for-russia",
+   "path": "Vless-Reality-White-Lists-Rus-Mobile.txt"
+  },
+  {
+   "repo": "Aaaclashv2raysingfreevpn/vpn-configs-for-russia",
+   "path": "WHITE-CIDR-RU-all.txt"
+  },
+  {
+   "repo": "Andrejewild/hiddify-singbox-configs-ru",
+   "path": "base64.txt"
+  },
+  {
+   "repo": "CidVpn/cid-vpn-config",
+   "path": "general.txt"
+  },
+  {
+   "repo": "Dublon666/vpn-configs-ru",
+   "path": "all_cfg.txt"
+  },
+  {
+   "repo": "Dublon666/vpn-configs-ru",
+   "path": "working_subscription.txt"
+  },
+  {
+   "repo": "Maskkost93/kizyak-vpn-4.0",
+   "path": "kizyakbeta6.txt"
+  },
+  {
+   "repo": "Maskkost93/kizyak-vpn-4.0",
+   "path": "kizyakbeta6BL.txt"
+  },
+  {
+   "repo": "Maskkost93/kizyak-vpn-4.0",
+   "path": "kizyakbeta7.txt"
+  },
+  {
+   "repo": "Maskkost93/kizyak-vpn-4.0",
+   "path": "kizyakbeta8.txt"
+  },
+  {
+   "repo": "Maskkost93/kizyak-vpn-4.0",
+   "path": "kizyaktestru.txt"
+  },
+  {
+   "repo": "ivanprochorov2022-debug/V2RayN-VPN-Source",
+   "path": "live.txt"
+  },
+  {
+   "repo": "kort0881/vpn-vless-configs-russia",
+   "path": "data/githubmirror/clean/ss.txt"
+  },
+  {
+   "repo": "kort0881/vpn-vless-configs-russia",
+   "path": "data/githubmirror/clean/trojan.txt"
+  },
+  {
+   "repo": "kort0881/vpn-vless-configs-russia",
+   "path": "data/githubmirror/clean/vless.txt"
+  },
+  {
+   "repo": "kort0881/vpn-vless-configs-russia",
+   "path": "data/githubmirror/ru-sni/trojan.txt"
+  },
+  {
+   "repo": "kort0881/vpn-vless-configs-russia",
+   "path": "data/githubmirror/ru-sni/vless.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/1.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/10.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/11.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/12.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/13.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/14.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/15.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/16.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/17.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/18.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/19.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/2.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/20.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/21.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/22.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/23.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/24.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/25.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/26.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/3.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/4.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/5.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/6.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/7.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/8.txt"
+  },
+  {
+   "repo": "nikita29a/FreeProxyList",
+   "path": "mirror/9.txt"
+  },
+  {
+   "repo": "qw1ls/Happ-V2Ray---qwilsVPN",
+   "path": "LTE.txt"
+  },
+  {
+   "repo": "qw1ls/Happ-V2Ray---qwilsVPN",
+   "path": "qwilsVPNall.txt"
+  },
+  {
+   "repo": "qw1ls/Happ-V2Ray---qwilsVPN",
+   "path": "qwilsVpnWHITE/QwilsVpnWHITE.txt"
+  },
+  {
+   "repo": "v0id9/vpn-configs",
+   "path": "vpn.txt"
+  },
+  {
+   "repo": "vomw/vpn-configs-for-russia",
+   "path": "BLACK_SS+All_RUS.txt"
+  },
+  {
+   "repo": "vomw/vpn-configs-for-russia",
+   "path": "BLACK_SS_WEAK_DPI_RUS.txt"
+  },
+  {
+   "repo": "vomw/vpn-configs-for-russia",
+   "path": "BLACK_VLESS_RUS.txt"
+  },
+  {
+   "repo": "vomw/vpn-configs-for-russia",
+   "path": "BLACK_VLESS_RUS_mobile.txt"
+  },
+  {
+   "repo": "vomw/vpn-configs-for-russia",
+   "path": "Vless-Reality-White-Lists-Rus-Mobile.txt"
+  },
+  {
+   "repo": "vomw/vpn-configs-for-russia",
+   "path": "WHITE-CIDR-RU-all.txt"
+  },
+  {
+   "repo": "vomw/vpn-configs-for-russia",
+   "path": "WHITE-SNI-RU-all.txt"
+  },
+  {
+   "repo": "wegjtz/Proxy-list-20k-server",
+   "path": "all_servers.txt"
+  },
+  {
+   "repo": "zyablya/Vpnchik",
+   "path": "Bless_ushel_gribochek.txt"
+  },
+  {
+   "repo": "sevcator/5ubscrpt10n",
+   "path": "protocols/vl.txt"
+  },
+  {
+   "repo": "sevcator/5ubscrpt10n",
+   "path": "protocols/tr.txt"
+  },
+  {
+   "repo": "sevcator/5ubscrpt10n",
+   "path": "protocols/ss.txt"
+  },
+  {
+   "repo": "partnermbp/RUS_VLESS",
+   "path": "subscription.txt"
+  },
+  {
+   "repo": "Hidashimora/free-vpn-anti-rkn",
+   "path": "1.txt"
+  },
+  {
+   "repo": "zieng2/wl",
+   "path": "vless_universal.txt"
+  },
+  {
+   "repo": "zieng2/wl",
+   "path": "vless_lite.txt"
+  },
+  {
+   "repo": "hussaroff/lte-universal-checked",
+   "path": "whitelist.txt"
+  },
+  {
+   "repo": "RKPchannel/RKP_bypass_configs",
+   "path": "whitelist.txt"
+  },
+  {
+   "repo": "RKPchannel/RKP_bypass_configs",
+   "path": "blacklist.txt"
+  },
+  {
+   "repo": "AirLinkVPN1/AirLinkVPN",
+   "path": "rkn_white_list"
+  },
+  {
+   "repo": "flaafix/AetrisVPN-white-list-lite",
+   "path": "AetrisVPN.txt"
+  },
+  {
+   "repo": "flaafix/AetrisVPN-black-list",
+   "path": "configs.txt"
+  },
+  {
+   "repo": "ksenkovsolo/HardVPN-bypass-WhiteLists-",
+   "path": "vpn-lte/WHITELIST-ALL.txt"
+  },
+  {
+   "repo": "whoahaow/rjsxrd",
+   "path": "bypass-all.txt"
+  },
+  {
+   "repo": "kort0881/vpn-checker-backend",
+   "path": "checked/RU_Best/ru_white_all_WHITE.txt"
+  },
+  {
+   "repo": "LimeHi/LimeVPN",
+   "path": "whitelist.txt"
+  },
+  {
+   "repo": "LimeHi/LimeVPN",
+   "path": "blacklist.txt"
+  },
+  {
+   "repo": "btsk161/Freeinternet_byMygalaru.github.io",
+   "path": "premium.txt"
+  },
+  {
+   "repo": "Diversan313/apex-parser",
+   "path": "subs/main/alive_full.txt"
+  },
+  {
+   "repo": "histeenn/VLESS-PO-GRIBI",
+   "path": "deploy/sub.txt"
+  },
+  {
+   "repo": "OVI-vpn/bs",
+   "path": "full.txt"
+  },
+  {
+   "repo": "aviamastersgh/vpn-free-russia",
+   "path": "verified_configs.txt"
+  },
+  {
+   "repo": "aviamastersgh/vpn-free-russia",
+   "path": "ru_configs.txt"
+  },
+  {
+   "repo": "aviamastersgh/vpn-free-russia",
+   "path": "all_configs.txt"
+  }
+ ]
+}

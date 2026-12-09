@@ -1,0 +1,48 @@
+#!/bin/sh
+# мок curl для sb-learn.
+#  /connections         -> $MOCK_T/conns.<n> (n = номер опроса, счётчик $MOCK_T/conns.cnt), иначе $MOCK_T/conns
+#  --interface (напрямую): ya.ru -> rc $MOCK_YARU_RC; хост -> строка -w из $MOCK_T/direct.<хост>@<IP> (если --resolve),
+#                          иначе $MOCK_T/direct.<хост> (по умолчанию «хорошо»)
+#  /proxies/<sel>/delay?url=... (тоннель): generate_204 -> $MOCK_TUN204 (204 = ок); хост -> Timeout, если $MOCK_T/tunnel.<хост> начинается с 000
+# Каждая проба хоста пишется в $MOCK_T/probes.log («direct host» / «tunnel host»).
+via=""; url=""; rip=""; nextres=0; pxold=0
+for a in "$@"; do
+	if [ "$nextres" = "1" ]; then rip=${a##*:}; nextres=0; continue; fi
+	case "$a" in
+		--resolve) nextres=1 ;;
+		--interface) via=direct ;;
+		--proxy) via=tunnel ;;
+		-x) via=tunnel; pxold=1 ;;
+		http://*|https://*) url="$a" ;;
+	esac
+done
+case "$url" in
+	*/proxies/*/delay*)   # clash API delay через селектор = проба «через тоннель»
+		target=$(echo "$url" | sed 's/.*url=//; s/&.*//; s/%3A/:/g; s#%2F#/#g')
+		case "$target" in *generate_204*) [ "${MOCK_TUN204:-204}" = "204" ] && printf '{"delay":120}' || printf '{"message":"Timeout"}'; exit 0 ;; esac
+		th=${target#*://}; th=${th%%/*}
+		echo "tunnel $th" >> "$MOCK_T/probes.log"
+		case "$(cat "$MOCK_T/tunnel.$th" 2>/dev/null)" in 000*) printf '{"message":"Timeout"}' ;; *) printf '{"delay":250}' ;; esac
+		exit 0 ;;
+	*/connections)
+		n=$(cat "$MOCK_T/conns.cnt" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$MOCK_T/conns.cnt"
+		if [ -f "$MOCK_T/conns.$n" ]; then cat "$MOCK_T/conns.$n"; else cat "$MOCK_T/conns" 2>/dev/null; fi
+		exit 0 ;;
+esac
+host=${url#*://}; host=${host%%/*}
+if [ "$via" = "direct" ]; then
+	case "$host" in ya.ru) exit "${MOCK_YARU_RC:-0}" ;; esac
+	echo "direct $host${rip:+@$rip}" >> "$MOCK_T/probes.log"
+	# --resolve: своя строка на (хост, IP), иначе — на хост
+	if [ -n "$rip" ] && [ -f "$MOCK_T/direct.$host@$rip" ]; then cat "$MOCK_T/direct.$host@$rip"; exit 0; fi
+	cat "$MOCK_T/direct.$host" 2>/dev/null || printf '200 300000 0.100 1.000'
+	exit 0
+fi
+if [ "$via" = "tunnel" ]; then
+	[ "$pxold" = "1" ] && echo "proxy-x $url" >> "$MOCK_T/probes.log"   # регрессия: проба тоннеля через -x (не наш вход)
+	case "$url" in *generate_204*) printf '%s' "${MOCK_TUN204:-204}"; exit 0 ;; esac
+	echo "tunnel $host" >> "$MOCK_T/probes.log"
+	cat "$MOCK_T/tunnel.$host" 2>/dev/null || printf '200 300000 0.200 1.500'
+	exit 0
+fi
+exit 0

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Мок sleep: в тестах паузы не нужны
+exit 0

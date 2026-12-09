@@ -1,0 +1,25 @@
+#!/bin/sh
+# мок start-stop-daemon: -S -b -m -p PIDFILE -x /bin/sh -- CMD
+# Запускает CMD в фоне и пишет его PID в PIDFILE (как настоящий -m).
+STATE="${ZAPRET_MOCK_STATE:-/tmp/zapret-test}"
+PIDF=""
+mkdir -p "$STATE" 2>/dev/null
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-p) PIDF="$2"; shift 2;;
+		-x) shift 2;;
+		--) shift; break;;
+		*) shift;;
+	esac
+done
+[ -n "$PIDF" ] || exit 1
+CMD="$*"
+# настоящий start-stop-daemon с "-x /bin/sh -- -c CMD" выполняет: sh -c CMD
+case "$CMD" in
+	-c\ *) CMD="${CMD#-c }";;
+esac
+rm -f "$PIDF"
+sh -c "$CMD" &
+pid=$!
+echo "$pid" > "$PIDF"
+exit 0

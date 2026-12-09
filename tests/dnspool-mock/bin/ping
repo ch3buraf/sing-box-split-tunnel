@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# mock ping: $SBT/chan-dead -> 100% loss, иначе 0% + avg
+SBT="${DNSPOOL_TEST_DIR:-/tmp/dnspool-test}"
+if [ -f "$SBT/chan-dead" ]; then
+  echo "3 packets transmitted, 0 received, 100% packet loss, time 2000ms"
+  exit 1
+fi
+echo "3 packets transmitted, 3 received, 0% packet loss, time 20ms"
+echo "rtt min/avg/max/mdev = 1.0/1.5/2.0/0.3 ms"
+exit 0

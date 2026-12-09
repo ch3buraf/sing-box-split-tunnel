@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# mock sing-box: only "check" supported; $SBT/check-fail -> rc 1
+SBT="${DNSPOOL_TEST_DIR:-/tmp/dnspool-test}"
+echo "$*" >> "$SBT/sing-box.calls"
+if [ "$1" = "check" ] && [ -f "$SBT/check-fail" ]; then exit 1; fi
+exit 0

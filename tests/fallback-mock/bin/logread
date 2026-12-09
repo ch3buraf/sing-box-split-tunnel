@@ -1,0 +1,34 @@
+#!/bin/sh
+# мок logread: без -f выдаёт файл $SBFALL_LOGREAD_FILE целиком.
+# -f: как настоящий logread -f — ТОЛЬКО новые строки (с конца файла на момент вызова):
+#   SBFALL_LOGREAD_HANG=1 -> опрос циклом 0.3 с (для smoke-тестов демона), сам
+#   завершается, когда файл песочницы удалён (trap тестов) — вечных orphan'ов нет;
+#   иначе -> сразу конец вывода (демон завершается после EOF).
+f="${SBFALL_LOGREAD_FILE:-/tmp/sbfallback-test/logread.txt}"
+[ -f "$f" ] || : > "$f"
+if [ "$1" = "-f" ]; then
+	if [ "${SBFALL_LOGREAD_HANG:-0}" != "1" ]; then
+		exit 0
+	fi
+	n=$(wc -l < "$f")
+	while [ -f "$f" ]; do
+		sleep 0.3
+		m=$(wc -l < "$f" 2>/dev/null || echo 0)
+		if [ "$m" -gt "$n" ]; then
+			sed -n "$(( n + 1 )),\$p" "$f"
+			n=$m
+		fi
+	done
+	exit 0
+fi
+# SBFALL_LOGREAD_STICK=1 — имитация busybox logread, который НЕ отдаёт EOF (02.12):
+# читатель проскакивает момент EOF и висит «в хвосте» вечно. Демон обязан выживать
+# (чтение под таймаутом) — иначе рефлекс слепнет (инцидент 02.12 21:33).
+if [ "${SBFALL_LOGREAD_STICK:-0}" = "1" ]; then
+	while :; do
+		cat "$f" 2>/dev/null
+		sleep 1
+	done
+fi
+cat "$f"
+exit 0

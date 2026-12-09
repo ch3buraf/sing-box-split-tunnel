@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Мок logread: содержимое $GOV_LOG_FILE (строки с штампами syslog заводит тест)
+[ -n "${GOV_LOG_FILE:-}" ] && cat "$GOV_LOG_FILE"
+exit 0

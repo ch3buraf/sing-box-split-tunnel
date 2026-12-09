@@ -1,0 +1,6 @@
+#!/bin/sh
+# Mock sing-box: "check -c <file>" fails when $MOCK_T/sb_check_fail exists.
+[ "$1" = check ] || exit 2
+echo "check $3" >> "${MOCK_T:?}/checks"
+[ -f "$MOCK_T/sb_check_fail" ] && { echo "FATAL mock: outbound broken"; exit 1; }
+exit 0

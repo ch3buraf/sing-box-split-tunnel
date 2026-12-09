@@ -1,0 +1,156 @@
+#!/bin/sh
+# /opt/etc/sb-seed — сидирование sb-learn из внешних баз доменов (08.12.2026).
+# Запускается из крона раз в час; добавляет домены из ru-blocked и zapret.hostlist
+# в очередь испытания learned-tunnel, не дожидаясь зависания клиентского трафика.
+# Не трогает: user-direct, домены нод, .ru/.su/.рф/.by/.kz, уже в learned/direct/neg.
+# Деплой: push-router-scripts.py sb-seed
+
+T_PROB="${T_PROB:-600}"        # длительность испытания (с)
+SEED_MAX="${SEED_MAX:-200}"    # лимит новых доменов за запуск
+TAG="[SEED]"
+
+if [ "${LEARN_TEST:-0}" = "1" ]; then
+	BASE="${LEARN_BASE:-/tmp/sblearn-test}"
+	LOG="$BASE/subhub.log"
+	STATE="$BASE/learned.state"
+	RS="$BASE/learned-tunnel.json"
+	NODE_CONF="$BASE/config.json"
+	USER_DIRECT="$BASE/user-direct.json"
+	USER_TUNNEL="$BASE/user-tunnel.json"
+	RUN="$BASE/run"
+	NEG="$RUN/neg"
+	NEGD="$RUN/negd"
+	STATE_D="$BASE/learned-direct.state"
+	RS_SOURCES="${SEED_RS_SOURCES:-}"   # пробел-разделённый список rule-set файлов для тестов
+	HOSTLIST_SOURCES="${SEED_HOST_SOURCES:-}"
+else
+	BASE=/etc/sing-box
+	LOG=/opt/var/log/subhub/subhub.log
+	STATE=/etc/sing-box/learned.state
+	RS=/etc/sing-box/rulesets/learned-tunnel.json
+	NODE_CONF=/etc/sing-box/config.json
+	USER_DIRECT=/etc/sing-box/rulesets/user-direct.json
+	USER_TUNNEL=/etc/sing-box/rulesets/user-tunnel.json
+	RUN=/tmp/sb-learn
+	NEG="$RUN/neg"
+	NEGD="$RUN/negd"
+	STATE_D=/etc/sing-box/learned-direct.state
+	RS_SOURCES="/etc/sing-box/rulesets/ru-blocked.json"
+	HOSTLIST_SOURCES="/opt/etc/zapret/zapret.hostlist"
+fi
+
+now() { date +%s; }
+log() { mkdir -p "$(dirname "$LOG")"; echo "$(date '+%Y-%m-%d %H:%M:%S') $TAG $*" >> "$LOG"; }
+sb_bin() { if [ -x /tmp/sing-box ] && [ "${LEARN_TEST:-0}" != "1" ]; then echo /tmp/sing-box; else echo sing-box; fi; }
+
+# точное совпадение первого поля
+has() { [ -f "$1" ] && awk -F'|' -v n="$2" '$1 == n { f=1 } END { exit !f }' "$1"; }
+drop() { [ -f "$1" ] || return 0; awk -F'|' -v n="$2" '$1 != n' "$1" > "$1.n"; mv "$1.n" "$1"; }
+put() { drop "$1" "$2"; echo "$3" >> "$1"; }
+
+# домен второго уровня (eTLD+1, грубо)
+base_domain() {
+	echo "$1" | awk -F. '{
+		n = NF; if (n <= 2) { print $0; exit }
+		sl = $(n-1)
+		if (length($n) == 2 && (sl == "co" || sl == "com" || sl == "net" || sl == "org" || sl == "ac" || sl == "gov"))
+			print $(n-2) "." $(n-1) "." $n
+		else print $(n-1) "." $n }' | tr 'A-Z' 'a-z'
+}
+
+# проверить что домен не следует сидировать
+excluded_seed() {   # $1=домен -> rc 0 = пропустить
+	local d="$1"
+	case "$d" in
+		*.ru|*.su|*.xn--p1ai|*.by|*.kz|*.ua|*.local|*.lan|*.invalid|localhost) return 0 ;;
+	esac
+	echo "$d" | grep -qE '^[0-9.]+$|:' && return 0    # IP вместо имени
+	grep -q "\"server\": *\"[^\"]*$d\"" "$NODE_CONF" 2>/dev/null && return 0   # домен ноды
+	# в user-direct — явный выбор «напрямую»
+	grep -q "\"$d\"" "$USER_DIRECT" 2>/dev/null && return 0
+	# уже в learned-tunnel или learned-direct — не трогаем
+	has "$STATE" "$d" && return 0
+	has "$STATE_D" "$d" && return 0
+	# в карантине (недавний откат)
+	[ -f "$NEG" ] && awk -F'|' -v d="$d" -v t="$(now)" '$1==d && $2>t { f=1 } END { exit !f }' "$NEG" && return 0
+	[ -f "$NEGD" ] && awk -F'|' -v d="$d" -v t="$(now)" '$1==d && $2>t { f=1 } END { exit !f }' "$NEGD" && return 0
+	return 1
+}
+
+# сгенерировать learned-tunnel.json из STATE (только probation/learned, не trial)
+write_ruleset_seed() {
+	local tmp="$RS.new"
+	mkdir -p "$(dirname "$RS")"
+	awk -F'|' '
+	 $3 != "trial" && NF {
+	   if ($1 !~ /^[.a-z0-9_-]+$/) { bad=1; next }
+	   if ($7=="exact" || $7=="seed") ex=ex (ex ? "," : "") "\"" $1 "\""
+	   else su=su (su ? "," : "") "\"" $1 "\""
+	 }
+	 END {
+	   if (bad) exit 1
+	   if (!ex && !su) ex="\"learned.invalid\""
+	   printf "{\"version\":3,\"rules\":["
+	   if (ex) printf "{\"domain\":[%s]}",ex
+	   if (su) printf "%s{\"domain_suffix\":[%s]}",ex ? "," : "",su
+	   print "]}"
+	 }' "$STATE" > "$tmp" || { rm -f "$tmp"; return 1; }
+	if ! "$(sb_bin)" rule-set compile --output "$RUN/check-seed.srs" "$tmp" >/dev/null 2>&1; then
+		rm -f "$tmp" "$RUN/check-seed.srs"
+		log "ОШИБКА: rule-set seed не прошёл компиляцию — список не тронут"
+		return 1
+	fi
+	rm -f "$RUN/check-seed.srs"
+	mv "$tmp" "$RS"
+}
+
+# извлечь домены из JSON rule-set (domain + domain_suffix)
+extract_ruleset() {   # $1=файл -> один домен на строку
+	[ -r "$1" ] || return 0
+	awk '{ while (match($0, /"([a-zA-Z0-9._-]+\.[a-zA-Z]{2,})"/, a)) {
+		d = tolower(a[1]); sub(/^\./, "", d); print d
+		$0 = substr($0, RSTART + RLENGTH) } }' "$1" 2>/dev/null
+}
+
+# извлечь домены из hostlist (один домен на строку, # — комментарий)
+extract_hostlist() {  # $1=файл -> один домен на строку
+	[ -r "$1" ] || return 0
+	awk '!/^#/ && NF { d=tolower($1); sub(/^\./, "", d); if (d ~ /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/) print d }' "$1" 2>/dev/null
+}
+
+# --- основной цикл ---
+main() {
+	local t added=0 d
+	t=$(now)
+	mkdir -p "$RUN"
+
+	# собрать все кандидаты во временный файл
+	local candidates="/tmp/sb-seed-cands.$$"
+	: > "$candidates"
+
+	for f in $RS_SOURCES; do
+		extract_ruleset "$f" >> "$candidates"
+	done
+	for f in $HOSTLIST_SOURCES; do
+		extract_hostlist "$f" >> "$candidates"
+	done
+
+	# нормализовать до eTLD+1 и дедуплицировать
+	sort -u "$candidates" | while read -r raw; do
+		[ -n "$raw" ] || continue
+		d=$(base_domain "$raw")
+		[ -n "$d" ] || continue
+		excluded_seed "$d" && continue
+		[ "$added" -ge "$SEED_MAX" ] && { log "лимит $SEED_MAX доменов за запуск — остальные пропущены"; break; }
+		put "$STATE" "$d" "$d|$t|probation|$(( t + T_PROB ))|0|$d|seed||"
+		added=$(( added + 1 ))
+	done
+
+	rm -f "$candidates"
+
+	if [ "$added" -gt 0 ]; then
+		write_ruleset_seed && log "добавлено $added доменов в probation из внешних баз"
+	fi
+}
+
+main

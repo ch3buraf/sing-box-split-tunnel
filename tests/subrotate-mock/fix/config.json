@@ -1,0 +1,151 @@
+{
+  "log": {
+    "level": "warn"
+  },
+  "inbounds": [
+    {
+      "type": "redirect",
+      "tag": "redir-in",
+      "listen": "0.0.0.0",
+      "listen_port": 7878
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "selector",
+      "tag": "proxy",
+      "outbounds": [
+        "auto",
+        "pay-provc2-FI",
+        "pay-prova-NL"
+      ],
+      "default": "auto"
+    },
+    {
+      "type": "urltest",
+      "tag": "auto",
+      "outbounds": [
+        "pay-provc2-FI",
+        "pay-provc2-SE"
+      ],
+      "interval": "30s"
+    },
+    {
+      "type": "vless",
+      "tag": "pay-provc2-FI",
+      "server": "fi.provc.example",
+      "server_port": 443,
+      "uuid": "11111111-1111-4111-8111-111111111111",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "fi.provc.example",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "firefox"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "short_id": "a1b2"
+        }
+      }
+    },
+    {
+      "type": "vless",
+      "tag": "pay-provc2-SE",
+      "server": "se.provc.example",
+      "server_port": 443,
+      "uuid": "11111111-1111-4111-8111-111111111111",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "se.provc.example",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "firefox"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+          "short_id": "c3d4"
+        }
+      }
+    },
+    {
+      "type": "vless",
+      "tag": "pay-provc2-PL",
+      "server": "pl.provc.example",
+      "server_port": 443,
+      "uuid": "11111111-1111-4111-8111-111111111111",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "pl.provc.example",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "firefox"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+          "short_id": "e5f6"
+        }
+      }
+    },
+    {
+      "type": "trojan",
+      "tag": "pay-provb-tr",
+      "server": "198.51.100.7",
+      "server_port": 443,
+      "password": "oldTrojanPw1",
+      "tls": {
+        "enabled": true,
+        "server_name": "api.provb.example"
+      }
+    },
+    {
+      "type": "socks",
+      "tag": "pay-prova-NL",
+      "server": "127.0.0.1",
+      "server_port": 10881
+    },
+    {
+      "type": "socks",
+      "tag": "pay-provb-2",
+      "server": "127.0.0.1",
+      "server_port": 10882
+    },
+    {
+      "type": "socks",
+      "tag": "pay-prova-SE",
+      "server": "127.0.0.1",
+      "server_port": 10883
+    },
+    {
+      "type": "socks",
+      "tag": "pay-provb-3",
+      "server": "127.0.0.1",
+      "server_port": 10884
+    },
+    {
+      "type": "vless",
+      "tag": "free-x-DE",
+      "server": "203.0.113.9",
+      "server_port": 443,
+      "uuid": "99999999-9999-4999-8999-999999999999"
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "final": "proxy"
+  },
+  "experimental": {
+    "clash_api": {
+      "external_controller": "127.0.0.1:9090"
+    }
+  }
+}

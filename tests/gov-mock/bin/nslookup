@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Мок nslookup (resolve4): доменных серверов в фикстуре нет
+exit 0

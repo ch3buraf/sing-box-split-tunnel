@@ -1,0 +1,16 @@
+#!/bin/sh
+# Mock curl for test-sub-rotate.sh: emulates clash_api /version and /proxies/<tag>/delay
+# from $MOCK_T/api_up and $MOCK_T/alive (written by world.sh).
+T=${MOCK_T:?}
+url=""
+for a in "$@"; do case "$a" in http://*|https://*) url=$a ;; esac; done
+case "$url" in
+*/version) [ -f "$T/api_up" ] && { echo '{"version":"mock"}'; exit 0; }; exit 7 ;;
+*/proxies/*/delay*)
+	[ -f "$T/api_up" ] || exit 7
+	tag=${url#*/proxies/}; tag=${tag%%/delay*}
+	echo "$tag" >> "$T/delay.log"
+	if grep -qx "$tag" "$T/alive" 2>/dev/null; then echo '{"delay":123}'; exit 0; fi
+	echo '{"message":"timeout"}'; exit 22 ;;
+esac
+exit 6

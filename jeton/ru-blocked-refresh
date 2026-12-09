@@ -1,0 +1,27 @@
+#!/bin/sh
+# /opt/etc/ru-blocked-refresh — проверка свежести ru-blocked и алерт если протух (08.12).
+# Локально на роутере НЕ собирает список (нет места на флеше); только проверяет mtime
+# rule-set на роутере против локального эталона даты и пишет в журнал subhub.
+# Сама пересборка — build-rulesets.py на ПК (cron ноутбука), деплой — deploy-ax3000.py.
+#
+# Логика: rule-set ru-blocked.srs старше ALERT_DAYS суток -> WARNING в журнал + diag health
+# показывает предупреждение (см. diag-ax3000.py: раздел проверки свежести).
+
+ALERT_DAYS="${ALERT_DAYS:-7}"
+RS=/etc/sing-box/rulesets/ru-blocked.srs
+LOG=/opt/var/log/subhub/subhub.log
+TAG="[RU-BLOCKED]"
+
+log() { mkdir -p "$(dirname "$LOG")"; echo "$(date '+%Y-%m-%d %H:%M:%S') $TAG $*" >> "$LOG"; }
+
+[ -f "$RS" ] || { log "КРИТИЧНО: $RS отсутствует — заблокированные идут по tunnel-default"; exit 1; }
+
+age=$(( $(date +%s) - $(date -r "$RS" +%s) ))
+days=$(( age / 86400 ))
+
+if [ "$days" -ge "$ALERT_DAYS" ]; then
+  log "ВНИМАНИЕ: ru-blocked не обновлялся ${days} сут (порог ${ALERT_DAYS}) — запусти build-rulesets.py на ПК и deploy-ax3000.py"
+  echo "STALE:${days}d"
+else
+  echo "OK:${days}d"
+fi

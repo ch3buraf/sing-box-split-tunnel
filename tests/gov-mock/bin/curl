@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Мок curl для тестов governor'а/ватчдога (test-subhub-pool.sh). Подменяет clash API
+# (127.0.0.1:9090) и пробы через клиентский путь (:9091). Реальную сеть не трогает.
+#
+# Состояние — файлы в $GOV_STATE_DIR (заводит тест):
+#   selector_now   текущий выбор селектора «proxy»        (по умолчанию auto)
+#   urltest_pick   текущий выбор urltest-группы «auto»    (по умолчанию pay-provc-DE)
+#   free_pick      текущий выбор «free-auto»              (по умолчанию free-verified-socks-US)
+# Сценарий — переменные окружения (списки тегов через пробел):
+#   MOCK_PROBE_FAIL="tag ..."   трафик через эти ноды не проходит (204 -> 000)
+#   MOCK_HEAVY_FAIL="tag ..."   64КБ через эти ноды не скачивается (лёгкие пробы проходят)
+#   MOCK_OPENAI="tag=403 ..."   код api.openai.com/v1/models через ноду (по умолчанию 401)
+#   MOCK_CHATGPT="tag=403 ..."  код chatgpt.com через ноду (по умолчанию 200)
+#   MOCK_TG="tag=403 ..."       код telegram.org через ноду (по умолчанию 200)
+#   MOCK_DC="tag=000 ..."       код discord.com/api/v9/gateway через ноду (по умолчанию 200)
+#   MOCK_DELAY_FAIL="tag ..."   delay-проба ноды (clash API) не отвечает
+#   MOCK_DELAY_SVC_FAIL="tag=tg,dc ..."  delay-проба КОНКРЕТНОГО сервиса на ноде не отвечает
+#   MOCK_SPEED_MBPS="tag=8 ..." скорость ноды (%{speed_download}), по умолчанию 10 Мбит/с
+#   MOCK_NO_FREE=1              в селекторе нет free-auto
+#   MOCK_API_DOWN=1             clash_api недоступен (пустой ответ, rc 7)
+#   MOCK_PROBE_204_MAXOK=N      из generate_204-вызовов ровно первые N (atomic counter под
+#                               mkdir-локом, БЕЗ опоры на порядок/время прихода) получают 204,
+#                               остальные 000 (сценарий «один из трёх параллельных curl'ов
+#                               ответил 204»); счётчик $SD/p204.seq — тест сбрасывает в reset().
+#                               Грабля: noclobber-создание одного и того же пути succeeds РОВНО
+#                               один раз — второй конкурент вечно крутится; поэтому mkdir-лок.
+SD="${GOV_STATE_DIR:?GOV_STATE_DIR not set}"
+
+url=""; proxy=""; method="GET"; data=""; wfmt=""; needval=""
+for a in "$@"; do
+  if [ -n "$needval" ]; then
+    case "$needval" in
+      -x) proxy="$a" ;; -d) data="$a" ;; --data-urlencode) data="$a" ;; -X) method="$a" ;; -w) wfmt="$a" ;;
+    esac
+    needval=""
+    continue
+  fi
+  case "$a" in
+    -x|-d|-X|-w|-o|-m|-H|--data-urlencode|--connect-timeout) needval="$a" ;;
+    -*) : ;;
+    *) url="$a" ;;
+  esac
+done
+
+in_list() { case " $1 " in *" $2 "*) return 0 ;; *) return 1 ;; esac; }
+code_for_node() {  # $1 = "tag=code ..." $2 = тег -> код или пусто
+  local e
+  for e in $1; do [ "${e%%=*}" = "$2" ] && { echo "${e##*=}"; return 0; }; done
+  return 1
+}
+delay_of() {
+  local v m
+  m="MOCK_DELAY_$(printf '%s' "$1" | tr -c 'A-Za-z0-9\n' '_')"
+  v="${!m}"
+  if [ -n "$v" ]; then echo "$v"; return; fi
+  case "$1" in
+    pay-provc-DE) echo 219 ;; pay-provc2-US) echo 180 ;; pay-provc2-JP) echo 631 ;;
+    pay-provb-3) echo 480 ;; pay-provc2-RU) echo 150 ;; free-auto|free-*) echo 2189 ;; *) echo 700 ;;
+  esac
+}
+
+sel=$(cat "$SD/selector_now" 2>/dev/null || echo auto)
+pick=$(cat "$SD/urltest_pick" 2>/dev/null || echo pay-provc-DE)
+free=$(cat "$SD/free_pick" 2>/dev/null || echo free-verified-socks-US)
+eff="$sel"; [ "$eff" = auto ] && eff="$pick"; [ "$eff" = free-auto ] && eff="$free"
+
+# --- пробы через клиентский путь (:9091) ---
+if [ -n "$proxy" ]; then
+  # журнал запросов (тест (g): chatgpt.com не запрашивается на обычном тике)
+  [ -n "$GOV_REQ_LOG" ] && printf '%s\n' "$url" >> "$GOV_REQ_LOG"
+  code=000; size=0
+  case "$url" in
+    *generate_204*) code=204 ;;
+    *speed.cloudflare*) code=200; size=65536 ;;
+    *api.openai.com*) code=401 ;;
+    *chatgpt.com*) code=200 ;;
+    *telegram.org*) code=200 ;;
+    *discord.com*) code=200 ;;
+  esac
+  if in_list "$MOCK_PROBE_FAIL" "$eff"; then code=000; size=0; fi
+  # частичный провал generate_204: атомарный счётчик (mkdir-лок + seq-файл), первые MAXOK — 204.
+  # Не зависит от того, какой из параллельных curl пришёл первым: любые N из M получат 204.
+  if [ -n "$MOCK_PROBE_204_MAXOK" ] && [ "$code" = "204" ]; then
+    n204=0; tries=0
+    while [ "$n204" -eq 0 ] && [ "$tries" -lt 200 ]; do
+      tries=$((tries + 1))
+      if mkdir "$SD/p204.lock" 2>/dev/null; then
+        cur204=$(cat "$SD/p204.seq" 2>/dev/null || echo 0)
+        case "$cur204" in ''|*[!0-9]*) cur204=0 ;; esac
+        n204=$((cur204 + 1))
+        printf '%s\n' "$n204" > "$SD/p204.seq"
+        rmdir "$SD/p204.lock" 2>/dev/null
+      fi
+    done
+    [ "$n204" -gt "$MOCK_PROBE_204_MAXOK" ] && code=000
+  fi
+  case "$url" in
+    *speed.cloudflare*) in_list "$MOCK_HEAVY_FAIL" "$eff" && size=37 ;;
+    *api.openai.com*) c=$(code_for_node "$MOCK_OPENAI" "$eff") && code="$c" ;;
+    *chatgpt.com*) c=$(code_for_node "$MOCK_CHATGPT" "$eff") && code="$c" ;;
+    *telegram.org*) c=$(code_for_node "$MOCK_TG" "$eff") && code="$c" ;;
+    *discord.com*) c=$(code_for_node "$MOCK_DC" "$eff") && code="$c" ;;
+  esac
+  case "$wfmt" in
+    '%{http_code}') echo "$code" ;;
+    '%{size_download}') echo "$size" ;;
+    '%{speed_download}')
+      mb=$(code_for_node "$MOCK_SPEED_MBPS" "$eff"); [ -n "$mb" ] || mb=10
+      echo $((mb * 125000)) ;;
+  esac
+  exit 0
+fi
+
+# --- clash API (127.0.0.1:9090) ---
+[ -n "$MOCK_API_DOWN" ] && exit 7
+case "$url" in
+  */version) echo '{"version":"1.14.4"}' ;;
+  */proxies/proxy|*/proxies/auto|*/proxies/free-auto)
+    name="${url##*/}"
+    if [ "$method" = "PUT" ]; then
+      tag=$(printf '%s' "$data" | sed 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')
+      echo "$tag" > "$SD/selector_now"
+      exit 0
+    fi
+    case "$name" in
+      proxy)
+        all='["auto","pay-provc-DE","pay-provc2-US","pay-provc2-JP","pay-provb-3","free-auto"]'
+        [ -n "$MOCK_NO_FREE" ] && all='["auto","pay-provc-DE","pay-provc2-US","pay-provc2-JP","pay-provb-3"]'
+        echo "{\"type\": \"Selector\", \"name\": \"proxy\", \"now\": \"$sel\", \"all\": $all}" ;;
+      auto) echo "{\"type\": \"URLTest\", \"name\": \"auto\", \"now\": \"$pick\", \"all\": [\"pay-provc-DE\",\"pay-provc2-US\",\"pay-provc2-JP\",\"pay-provb-3\"]}" ;;
+      free-auto) echo "{\"type\": \"URLTest\", \"name\": \"free-auto\", \"now\": \"$free\", \"all\": [\"free-verified-socks-US\",\"free-verified-vless-DE\"]}" ;;
+    esac ;;
+  */delay)
+    tag="${url##*/proxies/}"; tag="${tag%%/delay}"
+    # какой сервис запрашивали (--get --data-urlencode "url=<адрес>" приходит в $data)
+    svcurl="${data#url=}"; [ "$svcurl" = "$data" ] && svcurl=""
+    case "$svcurl" in
+      *telegram.org*) svc=tg ;; *discord.com*) svc=dc ;; *chatgpt.com*) svc=gpt ;;
+      *youtube.com*) svc=yt ;; *) svc=yt ;;
+    esac
+    if in_list "$MOCK_DELAY_FAIL" "$tag"; then echo '{"message":"Timeout"}'; exit 0; fi
+    bad=""
+    for e in $MOCK_DELAY_SVC_FAIL; do
+      [ "${e%%=*}" = "$tag" ] && bad="$bad ${e##*=}"
+    done
+    if in_list "$bad" "$svc"; then echo '{"message":"Timeout"}'; exit 0; fi
+    echo "{\"delay\":$(delay_of "$tag")}" ;;
+  */proxies/*)
+    tag="${url##*/}"
+    echo "{\"type\": \"Vless\", \"name\": \"$tag\", \"history\": [{\"time\": \"2026-11-26T12:00:00+03:00\", \"delay\": $(delay_of "$tag")}]}" ;;
+  *) exit 3 ;;
+esac
+exit 0

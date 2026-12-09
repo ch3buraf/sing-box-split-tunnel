@@ -1,0 +1,51 @@
+#!/bin/sh
+# мок nft для tests/test-zapret.sh: "таблица inet zapret" существует, если есть
+# маркер-файл; применённые правила копируются в applied.nft; каждый вызов пишется
+# в nft.calls (тест проверяет, что скрипт НЕ трогал чужие таблицы).
+STATE="${ZAPRET_MOCK_STATE:-/tmp/zapret-test}"
+CALLS="$STATE/nft.calls"
+APPLIED="$STATE/applied.nft"
+MARK="$STATE/nft-table.marker"
+mkdir -p "$STATE" 2>/dev/null
+printf '%s\n' "$*" >> "$CALLS"
+
+check=0
+file=""
+prev=""
+for a in "$@"; do
+	case "$prev" in
+		f) file="$a";;
+	esac
+	case "$a" in
+		-c) check=1;;
+		-f) prev="f"; continue;;
+	esac
+	prev=""
+done
+
+case "$1" in
+	-c)	# nft -c -f FILE - проверка без применения
+		[ -n "$file" ] && [ -f "$file" ] || exit 1
+		grep -q "table inet zapret" "$file" || exit 1
+		exit 0
+		;;
+	-f)	# nft -f FILE - применение
+		[ -n "$file" ] && [ -f "$file" ] || exit 1
+		cp "$file" "$APPLIED" || exit 1
+		: > "$MARK"
+		exit 0
+		;;
+	delete)	# nft delete table inet zapret
+		rm -f "$MARK" "$APPLIED"
+		exit 0
+		;;
+	list)
+		if [ "$3" = "zapret" ] || [ "$4" = "zapret" ]; then
+			[ -f "$MARK" ] || exit 1
+			cat "$APPLIED" 2>/dev/null
+			exit 0
+		fi
+		exit 0
+		;;
+	*) exit 0 ;;
+esac

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# mock nslookup (для будущего; drill в сценариях всегда есть): $SBT/doh-dead -> падаем
+SBT="${DNSPOOL_TEST_DIR:-/tmp/dnspool-test}"
+[ -f "$SBT/doh-dead" ] && exit 1
+echo "Server:\t127.0.0.1"
+echo "Address 1: 140.82.121.4"
+exit 0

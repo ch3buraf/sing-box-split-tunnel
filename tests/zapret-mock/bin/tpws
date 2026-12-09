@@ -1,0 +1,12 @@
+#!/bin/sh
+# мок tpws (движок): пишет маркер "жив", держится, пока не убит; аргументы - в tpws.args.
+# sleep в фоне + wait: иначе TERM ждал бы конца sleep и процесс не умирал.
+STATE="${ZAPRET_MOCK_STATE:-/tmp/zapret-test}"
+PORT="${ZAPRET_PORT:-10900}"
+MARK="$STATE/tpws.running"
+printf '%s\n' "$*" > "$STATE/tpws.args"
+: > "$MARK"
+sleep 3600 &
+SLEEP_PID=$!
+trap 'rm -f "$MARK"; kill $SLEEP_PID 2>/dev/null; exit 0' TERM INT
+wait $SLEEP_PID

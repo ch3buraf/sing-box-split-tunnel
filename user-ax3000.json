@@ -1,0 +1,269 @@
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "tag": "local-direct",
+        "address": "94.140.14.14",
+        "detour": "direct"
+      }
+    ],
+    "rules": [
+      {
+        "domain_suffix": [
+          ".ru",
+          ".su",
+          "mail.ru",
+          "ok.ru",
+          "vk.com",
+          "vkvideo.ru",
+          "yandex.net",
+          "yandex.ru",
+          "yastatic.net"
+        ],
+        "server": "local-direct"
+      },
+      {
+        "domain_suffix": [
+          "nodes.invalid"
+        ],
+        "server": "local-direct"
+      },
+      {
+        "domain_suffix": [
+          "battlestategames.com",
+          "escapefromtarkov.com"
+        ],
+        "server": "local-direct"
+      },
+      {
+        "process_name": [
+          "BsgLauncher.exe",
+          "EscapeFromTarkov.exe",
+          "EscapeFromTarkov_BE.exe",
+          "BEService_x64.exe"
+        ],
+        "server": "local-direct"
+      },
+      {
+        "domain_suffix": [
+          "akamaihd.net",
+          "steamcommunity.com",
+          "steamcontent.com",
+          "steamgames.com",
+          "steampowered.com",
+          "steamstatic.com",
+          "steamusercontent.com"
+        ],
+        "server": "local-direct"
+      },
+      {
+        "process_name": [
+          "steam.exe",
+          "cs2.exe",
+          "deadlock.exe"
+        ],
+        "server": "local-direct"
+      },
+      {
+        "process_name": [
+          "Battle.net.exe",
+          "Hearthstone.exe"
+        ],
+        "server": "local-direct"
+      }
+    ],
+    "final": "local-direct",
+    "strategy": "prefer_ipv4"
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "interface_name": "tun10",
+      "mtu": 1500,
+      "stack": "mixed",
+      "endpoint_independent_nat": true,
+      "auto_route": true,
+      "strict_route": true,
+      "auto_redirect": false,
+      "address": [
+        "172.18.0.1/30",
+        "fdfe:dcba:9876::1/126"
+      ]
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "selector",
+      "tag": "proxy",
+      "outbounds": [
+        "auto",
+        "direct"
+      ],
+      "default": "auto"
+    },
+    {
+      "type": "urltest",
+      "tag": "auto",
+      "outbounds": [
+        "direct"
+      ],
+      "url": "https://www.gstatic.com/generate_204",
+      "interval": "1m",
+      "tolerance": 75,
+      "interrupt_exist_connections": false
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "port": 53,
+        "outbound": "direct"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "network": "udp",
+        "port": 443,
+        "action": "reject"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      },
+      {
+        "process_name": [
+          "BsgLauncher.exe",
+          "EscapeFromTarkov.exe",
+          "EscapeFromTarkov_BE.exe",
+          "BEService_x64.exe"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "domain_suffix": [
+          "battlestategames.com",
+          "cdn.ozone.ru",
+          "escapefromtarkov.com",
+          "my.rt.ru",
+          "mypost.ru",
+          "ozon-dns.ru",
+          "ozon.com",
+          "ozon.ru",
+          "ozonby.com",
+          "ozoncdn.net",
+          "ozone.ru",
+          "ozonfintech.ru",
+          "ozontravel.ru",
+          "ozonwallet.ru",
+          "rt.ru"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "process_name": [
+          "steam.exe",
+          "cs2.exe",
+          "deadlock.exe"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "domain_suffix": [
+          "akamaihd.net",
+          "cdn.ozone.ru",
+          "my.rt.ru",
+          "mypost.ru",
+          "ozon-dns.ru",
+          "ozon.com",
+          "ozon.ru",
+          "ozonby.com",
+          "ozoncdn.net",
+          "ozone.ru",
+          "ozonfintech.ru",
+          "ozontravel.ru",
+          "ozonwallet.ru",
+          "rt.ru",
+          "steamcommunity.com",
+          "steamcontent.com",
+          "steamgames.com",
+          "steampowered.com",
+          "steamstatic.com",
+          "steamusercontent.com"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "process_name": [
+          "Battle.net.exe",
+          "Hearthstone.exe"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "domain_suffix": [
+          "cdn.ozone.ru",
+          "my.rt.ru",
+          "mypost.ru",
+          "nodes.invalid",
+          "ozon-dns.ru",
+          "ozon.com",
+          "ozon.ru",
+          "ozonby.com",
+          "ozoncdn.net",
+          "ozone.ru",
+          "ozonfintech.ru",
+          "ozontravel.ru",
+          "ozonwallet.ru",
+          "rt.ru"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "domain_suffix": [
+          ".ru",
+          ".su",
+          "cdn.ozone.ru",
+          "mail.ru",
+          "my.rt.ru",
+          "mypost.ru",
+          "ok.ru",
+          "ozon-dns.ru",
+          "ozon.com",
+          "ozon.ru",
+          "ozonby.com",
+          "ozoncdn.net",
+          "ozone.ru",
+          "ozonfintech.ru",
+          "ozontravel.ru",
+          "ozonwallet.ru",
+          "rt.ru",
+          "vk.com",
+          "vkvideo.ru",
+          "yandex.net",
+          "yandex.ru",
+          "yastatic.net"
+        ],
+        "outbound": "direct"
+      }
+    ],
+    "final": "proxy",
+    "default_domain_resolver": {
+      "server": "local-direct"
+    },
+    "auto_detect_interface": true
+  }
+}

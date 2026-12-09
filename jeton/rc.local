@@ -1,0 +1,56 @@
+# VPN nft-redirect restore (auto, add-subscription 27.09.2026)
+nft add table ip vpnredir 2>/dev/null
+nft add chain ip vpnredir pre '{ type nat hook prerouting priority dstnat + 10; }' 2>/dev/null
+nft flush chain ip vpnredir pre 2>/dev/null
+nft add rule ip vpnredir pre ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8 } return 2>/dev/null
+nft add rule ip vpnredir pre iifname br-lan meta l4proto tcp redirect to :7878 2>/dev/null
+/etc/sing-box/discord-udp.sh
+
+# 06.12: резерв свободной памяти. Вендорское значение min_free_kbytes=839 заставляло ядро
+# вытеснять память СИНХРОННО в обработчике пакетов (direct reclaim): монитор 06.12 поймал
+# провалы связи (ext до 780 мс, gw до 148 мс) ровно в момент pgscan_direct +11 тыс. страниц
+# и падения MemAvailable до 17 МБ. 6 МБ резерва переводят вытеснение в фоновый kswapd.
+sysctl -w vm.min_free_kbytes=6144 >/dev/null 2>&1 || echo 6144 > /proc/sys/vm/min_free_kbytes
+
+# crontab страховка (слетал после ребута 10.10; 11.10 subhub-pool; 15.11 dns-pool)
+grep -q subhub-pool /etc/crontabs/root 2>/dev/null || {
+  echo '*/5 * * * * /opt/etc/subhub' > /etc/crontabs/root
+  echo '* * * * * /opt/etc/subhub-pool' >> /etc/crontabs/root
+  echo '*/5 * * * * /opt/etc/dns-pool.sh' >> /etc/crontabs/root
+  echo '*/5 * * * * sh /etc/sing-box/discord-udp.sh' >> /etc/crontabs/root
+  chmod 600 /etc/crontabs/root
+  /etc/init.d/cron restart
+}
+# ранний повтор udpmark (tun10 мог быть не готов при старте)
+( sleep 45; sh /etc/sing-box/discord-udp.sh ) &
+
+# 19.11: самовосстановление ядра sing-box 1.14 после ребута (крон 4:23 повторит при неудаче)
+( sleep 90; sh /etc/sing-box/restore114.sh ) &
+
+# 26.11: рефлекс на лету (sb-fallback) при загрузке
+/opt/etc/sb-fallback daemon >/dev/null 2>&1 &
+
+# 27.11: страховка выше не знает строк крона, добавленных позже (sb-fallback 26.11, sub-sync 27.11) —
+# дописываем недостающие по одной (идемпотентно). Без строки sub-sync ротация ключей молча встала бы.
+# 03.12: та же страховка для повторного restore114.sh (без неё после ребута ядро 1.14 может не вернуться).
+_cf=0
+grep -q '/opt/etc/sb-fallback' /etc/crontabs/root 2>/dev/null || { echo '*/5 * * * * /opt/etc/sb-fallback daemon >/dev/null 2>&1' >> /etc/crontabs/root; _cf=1; }
+grep -q '/opt/etc/sub-sync.sh' /etc/crontabs/root 2>/dev/null || { echo '17 */6 * * * /opt/etc/sub-sync.sh apply >/dev/null 2>&1' >> /etc/crontabs/root; _cf=1; }
+grep -q '/etc/sing-box/restore114.sh' /etc/crontabs/root 2>/dev/null || { echo '4 23 * * * sh /etc/sing-box/restore114.sh' >> /etc/crontabs/root; _cf=1; }
+# 06.12: строка sb-learn слетала после каждого ребута — при загрузке крон перезаписывается заново,
+# а страховка знала только sb-fallback, sub-sync и restore114. Без неё самообучение молча вставало.
+grep -q '/opt/etc/sb-learn' /etc/crontabs/root 2>/dev/null || { echo '* * * * * /opt/etc/sb-learn tick >/dev/null 2>&1' >> /etc/crontabs/root; _cf=1; }
+[ "$_cf" = 1 ] && { chmod 600 /etc/crontabs/root; /etc/init.d/cron restart; }
+
+# 09.12: автозапуск полосы после загрузки сети; гварды и повторный start — в zapret.sh.
+# Ошибка запуска не мешает rc.local; крон и сам rc.local не переписываем.
+( sleep 120 && sh /opt/etc/zapret.sh start ) >/dev/null 2>&1 &
+
+# 09.12: резолвер роутера - сперва dnsmasq (-> sing-box dns-in, чистые ответы), иначе
+# резолверы провайдера: для хостов полосы они иногда отдают отравленный IP
+# (87.245.222.23x) - соединение висело в SYN_SENT, ~25% запросов YouTube падало.
+# Апстрим провайдера оставляем вторым: если dnsmasq/sing-box лежат, DNS продолжит работать.
+if [ -s /etc/resolv.conf ] && ! grep -q '^nameserver 127.0.0.1' /etc/resolv.conf 2>/dev/null; then
+  { echo 'nameserver 127.0.0.1'; cat /etc/resolv.conf; } > /tmp/resolv.conf.new 2>/dev/null &&
+  [ -s /tmp/resolv.conf.new ] && cat /tmp/resolv.conf.new > /etc/resolv.conf && rm -f /tmp/resolv.conf.new
+fi

@@ -1,0 +1,13 @@
+#!/bin/sh
+# мок curl: rc берём из env по URL.
+#  - контрольный сайт канал-guard ($SBFALL_YARU_RC, по умолчанию 0 = отвечает)
+#  - контрольная проба IP ($SBFALL_CURL_IP_RC, по умолчанию 28 = таймаут, «мёртв»)
+# 02.12: последний аргумент берём POSIX-способом (`for url do :; done`): конструкция
+# ${@:$#} — башизм, и под /bin/sh=dash (Git Bash) мок падал с «Bad substitution» ->
+# curl отдавал rc=2 вместо 28 -> авто-путь learn() считал IP живым и НИЧЕГО не учил
+# (19 красных проверок test-sb-fallback.sh).
+for url do :; done
+case "$url" in
+	*ya.ru*) exit "${SBFALL_YARU_RC:-0}" ;;
+	*)       exit "${SBFALL_CURL_IP_RC:-28}" ;;
+esac

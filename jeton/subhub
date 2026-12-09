@@ -1,0 +1,398 @@
+#!/bin/sh
+# ============================================================
+# subhub v2 — watchdog VLESS (sing-box) для Jeton AX3000
+# Крон: каждые 5 минут (*/5 * * * * /opt/etc/subhub)
+#
+# Что делает:
+#   1. sing-box жив? нет — старт (троттл 5 мин)
+#   2. redir-in слушает :7878? нет — рестарт (троттл 30 мин)
+#      [класс инцидента 29.09: конфиг без redir-in + nft redirect = мёртвый интернет]
+#   3. tun10 поднят? нет — рестарт
+#   4. «urltest залип» (26.11): >30 dial-timeout за 10 минут на ноде ВЫХОДА И трафик мёртв —
+#      сначала governor (тик каждую минуту, переключает селектор без рестарта), рестарт
+#      только если два тика подряд не помогло (троттл 2 ч). Рестарт sing-box рвёт
+#      все открытые сессии (YouTube SABR-подписи привязаны к egress-IP) — это
+#      источник отвалов («рестарт-шторм сам по себе источник отвалов»), поэтому
+#      рестарт — крайняя мера (инциденты 16.11 и 26.11 15:00).
+#   5. раз в час — матрица TCP-доступности нод в лог (наблюдаемость)
+#   6. ротация лога (384КБ, держим младшие 192КБ)
+#   7. уборка осиротевших ТЕСТОВЫХ инстансов sing-box (run -c /tmp/...),
+#      оставшихся после обрыва SSH (инцидент 16.11)
+#   8. защита ОТ OOM только боевого sing-box (26.11; стартовая — в /etc/init.d/sing-box)
+#   9. суточный дайджест (00:00)
+#
+# ВАЖНО: pkill на роутере НЕТ — только kill по PID из ps.
+# Убивать тестовые инстансы можно только по паттерну 'run -c /tmp/'
+# (main = 'run -c /etc/sing-box/config.json' — не трогать!).
+# ============================================================
+
+LOGDIR="/opt/var/log/subhub"
+LOG="$LOGDIR/subhub.log"
+# 26.11: было 64КБ (хранится половина суток — дайджесту не из чего собираться, история терялась).
+# 384КБ ≈ 3 суток событий; при переполнении держим младшие 192КБ.
+MAXLOG=393216
+CONFIG="/etc/sing-box/config.json"
+INIT="/etc/init.d/sing-box"
+TMPD=/tmp
+
+# WDTEST=1 — тестовый режим (test-subhub-pool.sh на ПК): журнал в файл, конфиг/init/флаги — в
+# песочнице, после раздела 4 (STUCK) выходим: остальные разделы трогают реальную систему.
+if [ -n "$WDTEST" ]; then
+  TMPD="${WDTEST_TMP:?WDTEST_TMP not set}"
+  LOGDIR="$TMPD/log"
+  LOG="$LOGDIR/subhub.log"
+  CONFIG="${WDTEST_CONFIG:-/tmp/pooltest.json}"
+  INIT="${WDTEST_INIT:?WDTEST_INIT not set}"
+fi
+FLAG_START="$TMPD/subhub.laststart"
+FLAG_7878="$TMPD/subhub.last7878"
+FLAG_STUCK="$TMPD/subhub.laststuck"
+FLAG_MATRIX="$TMPD/subhub.lastmatrix"
+STUCKFILE="$TMPD/subhub.stuckip"
+
+mkdir -p "$LOGDIR"
+
+log() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [$1] $2" >> "$LOG"
+    size=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+    [ "$size" -gt "$MAXLOG" ] && tail -c 196608 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+}
+
+throttled() { # $1=flagfile $2=секунды
+    now=$(date +%s)
+    last=$(cat "$1" 2>/dev/null || echo 0)
+    [ $((now - last)) -gt "$2" ]
+}
+touch_flag() { date +%s > "$1"; }
+
+main_pid() {  # 26.11: боевой sing-box (run -c /etc/sing-box/...), а НЕ пробный инстанс (run -c /tmp/...)
+    local p
+    for p in $(pidof sing-box 2>/dev/null); do
+        tr '\000' ' ' 2>/dev/null < "/proc/$p/cmdline" | grep -q -- '-c /etc/sing-box/' && { echo "$p"; return 0; }
+    done
+    pidof sing-box 2>/dev/null | awk '{print $1}'
+}
+
+recent_log() {  # $1=секунд назад — строки logread не старше (по штампу syslog «Mon DD HH:MM:SS»).
+    # 26.11: окно logread — это СТРОКИ, а не время. 60 таймаутов часовой давности держали «залип»
+    # и 26.11 15:00 привели к лишнему рестарту sing-box (рестарт рвёт все сессии).
+    logread 2>/dev/null | awk -v wt="$(date '+%d %H %M %S')" -v win="$1" '
+        BEGIN { split(wt, n, " "); now = (n[1] + 0) * 86400 + n[2] * 3600 + n[3] * 60 + n[4]
+                MON = "JanFebMarAprMayJunJulAugSepOctNovDec" }
+        { m = index(MON, $2); if (m == 0 || m % 3 != 1) next
+          split($4, tt, ":"); k = ($3 + 0) * 86400 + tt[1] * 3600 + tt[2] * 60 + tt[3]
+          age = now - k; if (age >= 0 && age < win) print }'
+}
+
+# ── 1. процесс ────────────────────────────────────────────────
+if ! pidof sing-box >/dev/null 2>&1; then
+    if throttled "$FLAG_START" 300; then
+        touch_flag "$FLAG_START"
+        log "START" "sing-box не запущен — старт"
+        "$INIT" start >/dev/null 2>&1
+        sleep 5
+        pidof sing-box >/dev/null 2>&1 && log "START" "sing-box поднят" \
+            || log "ERROR" "sing-box не стартовал"
+    fi
+    exit 0
+fi
+
+# ── 2. redir-in :7878 ─────────────────────────────────────────
+if ! netstat -tln 2>/dev/null | grep -q ':7878 .*LISTEN'; then
+    if throttled "$FLAG_7878" 1800; then
+        touch_flag "$FLAG_7878"
+        log "RESTART" "порт 7878 не слушается (redir-in мёртв?) — рестарт"
+        "$INIT" restart >/dev/null 2>&1
+    fi
+    exit 0
+fi
+
+# ── 3. tun10 ──────────────────────────────────────────────────
+if grep -q '"type": "tun"' "$CONFIG" 2>/dev/null; then
+    if ! ip link show tun10 >/dev/null 2>&1; then
+        log "RESTART" "tun10 отсутствует — рестарт"
+        "$INIT" restart >/dev/null 2>&1
+        exit 0
+    fi
+fi
+
+# ── 4. urltest залип на мёртвом IP ────────────────────────────
+# ── 4. «urltest залип» — КРАЙНЯЯ МЕРА (26.11): рестарт только если трафик РЕАЛЬНО мёртв ──────
+# Условие: >30 таймаутов за последние STUCK_WIN секунд на IP НОДЫ ВЫХОДА (не любой ноды пула:
+# urltest пробует каждую, и флап соседа — не повод рвать все сессии) И проба трафика не проходит.
+# Таймауты считаем по текущему PID и по времени: окно logread — это СТРОКИ.
+# До 26.11 было «любые 60 строк в окне»: 26.11 15:00 — рестарт из-за 60 СТАРЫХ таймаутов US,
+# когда governor уже 5 минут как увёл трафик на другую ноду.
+STUCK_WIN=600
+FLAG_NOISE="$TMPD/subhub.lastnoise"
+probe204() {
+    local i rc
+    # 26.11 (split-режим): youtube.com всегда идёт в тоннель; www.gstatic.com с раздельной схемой
+    # идёт напрямую и не годится как проба тоннеля
+    for i in 1 2 3; do
+        rc=$(curl -s -o /dev/null -m 5 -w '%{http_code}' -x http://127.0.0.1:9091 https://www.youtube.com/generate_204 2>/dev/null)
+        [ "$rc" = "204" ] && return 0
+        sleep 2
+    done
+    return 1
+}
+egress_tag() {  # нода выхода: закреплённая в селекторе или выбор urltest (clash_api; пусто = API нет)
+    local s
+    s=$(curl -s -m 3 http://127.0.0.1:9090/proxies/proxy 2>/dev/null | grep -o '"now": *"[^"]*"' | head -1 | cut -d'"' -f4)
+    [ "$s" = "auto" ] && s=$(curl -s -m 3 http://127.0.0.1:9090/proxies/auto 2>/dev/null | grep -o '"now": *"[^"]*"' | head -1 | cut -d'"' -f4)
+    echo "$s"
+}
+egress_ips() {  # IP-литерал сервера ноды $1 (доменное имя — пусто: без резолва счёт по IP невозможен)
+    local s
+    s=$(awk -v t="\"$1\"" 'index($0, "\"tag\": " t){f=1}
+         f && /"server":/{gsub(/[ ",]/,""); sub(/^server:/,""); print; exit}' "$CONFIG")
+    case "$s" in *[!0-9.]*|"") return 1 ;; *) echo "$s" ;; esac
+}
+PID=$(main_pid)
+ET=$(egress_tag)
+errs=$(recent_log "$STUCK_WIN" | grep "sing-box\[$PID\]" | grep 'dial tcp' | grep 'i/o timeout')
+if [ -n "$ET" ] && egress_ips "$ET" >/dev/null; then
+    cnt=0
+    for ip in $(egress_ips "$ET"); do
+        n=$(echo "$errs" | grep -c "dial tcp $ip:")
+        cnt=$((cnt + n))
+    done
+    ips="$ET"
+else
+    # нет clash_api (1.12 после ребута) или доменный сервер: старое правило — ≤2 разных IP в окне
+    cnt=$(echo "$errs" | grep -c 'ERROR')
+    ips=$(echo "$errs" | grep -oE 'dial tcp [0-9.]+' | awk '{print $3}' | sort -u | wc -l)
+    [ "$ips" -le 2 ] || cnt=0
+fi
+if [ "$cnt" -gt 30 ]; then
+    if probe204; then
+        # таймауты есть, а клиентский трафик идёт (governor уже переключил / шторм утих) — не трогаем
+        if throttled "$FLAG_NOISE" 3600; then
+            touch_flag "$FLAG_NOISE"
+            log "STUCK-NOISE" "таймаутов $cnt за ${STUCK_WIN}с на $ips, но трафик идёт (204) — рестарта нет"
+        fi
+        rm -f "$STUCKFILE"
+    elif [ "$(cat "$STUCKFILE" 2>/dev/null)" != "$ips" ]; then
+        # первый тик: governor (крон каждую минуту) переключает селектор через clash_api,
+        # рестарт sing-box НЕ делаем — рестарт рвёт открытые сессии.
+        echo "$ips" > "$STUCKFILE"
+        log "STUCK" "$ips: таймаутов $cnt за ${STUCK_WIN}с и трафик мёртв — governor переключает (тик 1 мин), рестарт отложен"
+    elif throttled "$FLAG_STUCK" 7200; then
+        # та же картина второй тик подряд (≥10 мин трафик мёртв) — governor не справился: рестарт
+        touch_flag "$FLAG_STUCK"
+        log "RESTART" "$ips: таймаутов $cnt за ${STUCK_WIN}с, трафик мёртв два тика, governor не помог — рестарт"
+        # procd respawn × ручной рестарт давал два инстанса: останавливаем, добиваем хвосты, стартуем
+        "$INIT" stop >/dev/null 2>&1
+        sleep 2
+        for p in $(pidof sing-box 2>/dev/null); do
+            tr '\000' ' ' 2>/dev/null < "/proc/$p/cmdline" | grep -q -- '-c /etc/sing-box/' && kill -9 "$p" 2>/dev/null
+        done
+        "$INIT" start >/dev/null 2>&1
+        rm -f "$STUCKFILE"
+    fi
+else
+    rm -f "$STUCKFILE"
+fi
+
+# ── 4.7 рефлекс sb-fallback: свежесть ЦИКЛА, а не процесса (02.12) ──────
+# 02.12 21:33: демон sb-fallback жил, лок обновлял тикер, а poll.ts стоял 100+ мин —
+# конвейер чтения syslog завис (busybox logread отдаёт EOF один раз; при потоке записей
+# демон проскакивает этот момент и читает «в хвост» вечно). Крон не перезапускал (лок
+# живой), ватчдог демона не проверял — рефлекс слепой. Теперь смотрим МЕТКУ ЦИКЛА:
+# молчит дольше FB_STALE — демон перезапущен.
+FB_BIN="${WDTEST_FB_BIN:-/opt/etc/sb-fallback}"
+FB_POLL="${WDTEST_FB_POLL:-/tmp/sb-fallback/poll.ts}"
+FB_LOCK="${WDTEST_FB_LOCK:-/tmp/sb-fallback.lock}"
+FB_STALE="${WDTEST_FB_STALE:-180}"
+fb_daemon_pids() {  # PID'ы демона рефлекса: /proc (роутер) + ps -ef (тесты на ПК, где /proc нет)
+    local p c
+    for p in /proc/[0-9]*; do
+        [ -r "$p/cmdline" ] || continue
+        c=$(tr '\000' ' ' < "$p/cmdline" 2>/dev/null)
+        case "$c" in
+            *"$FB_BIN daemon"*) echo "${p#/proc/}" ;;
+        esac
+    done
+    ps -ef 2>/dev/null | grep "$FB_BIN daemon" | grep -v grep | awk '{print $2}'
+}
+if [ -f "$FB_POLL" ]; then
+    fb_ts=$(cat "$FB_POLL" 2>/dev/null || echo 0)
+    case "$fb_ts" in ''|*[!0-9]*) fb_ts=0 ;; esac
+    fb_age=$(( $(date +%s) - fb_ts ))
+    if [ "$fb_age" -gt "$FB_STALE" ]; then
+        for p in $(fb_daemon_pids); do
+            kill "$p" 2>/dev/null
+        done
+        sleep 1
+        rm -rf "$FB_LOCK" 2>/dev/null
+        "$FB_BIN" daemon >/dev/null 2>&1 &
+        log "RESTART" "рефлекс sb-fallback: цикл молчит ${fb_age}с (poll.ts) — демон перезапущен"
+    fi
+fi
+
+[ -n "$WDTEST" ] && exit 0
+
+# ── 5. матрица доступности нод (раз в час) ────────────────────
+# TCP-доступность с bind на WAN (обход policy-routing в tun).
+# v2 (01.12): пары server|port|sni|type из outbounds (DNS-секции и теги больше не попадают —
+# раньше «doh-direct»/«127.0.0.1» «бились» как адреса и ложно оживали на локальном TLS).
+# Домен — curl по имени (SNI верный); IP с tls.server_name — curl --resolve (голый IP без
+# SNI у reality/CF ложно мёртв — «provc всегда мёртв» 30.11 был именно этим); socks/vmess
+# (без TLS) пропускаются — их живость мерит free-auto urltest, TLS-проба к ним ложно DEAD.
+# Мостовые 127.0.0.1 пропускаются: это не путь до ноды.
+# rc=7/28 → TCP-DEAD; 35/56/60/0 → TCP-OK (TLS падает — норма).
+if throttled "$FLAG_MATRIX" 3600; then
+    touch_flag "$FLAG_MATRIX"
+    WAN=$(ip -4 route show default 2>/dev/null | grep -o 'src [0-9.]*' | awk '{print $2}' | head -1)
+    if [ -n "$WAN" ]; then
+        pairs=$(awk '
+            /^  "outbounds": \[/ { ino=1; next }
+            /^  \],/ { ino=0 }
+            ino && /"server":/ { s=$0; sub(/.*"server": "/,"",s); sub(/".*/,"",s); srv=s }
+            ino && /"server_port":/ { p=$0; sub(/.*"server_port": /,"",p); sub(/[^0-9].*/,"",p); prt=p }
+            ino && /"server_name":/ { n=$0; sub(/.*"server_name": "/,"",n); sub(/".*/,"",n); sni=n }
+            ino && /"type": "(vless|vmess|trojan|socks)"/ { t=$0; sub(/.*"type": "/,"",t); sub(/".*/,"",t); typ=t }
+            /^    \},?/ && srv!="" { print srv "|" prt "|" sni "|" typ; srv=prt=sni=typ="" }
+            END { if (srv!="") print srv "|" prt "|" sni "|" typ }
+        ' "$CONFIG")
+        alive=""
+        total=0
+        skipped=0
+        for p in $pairs; do
+            srv=${p%%|*}; r=${p#*|}; prt=${r%%|*}; r=${r#*|}; sni=${r%%|*}; typ=${r#*|}
+            case "$srv" in
+                127.0.0.1) skipped=$((skipped+1)); continue ;;
+            esac
+            case "$srv" in
+                *[0-9].[0-9]*|*.[0-9]) ip="$srv" ;;
+                *) ip=$(nslookup "$srv" 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | grep -v '^127' | tail -1) ;;
+            esac
+            [ -z "$ip" ] && continue
+            [ -z "$prt" ] && prt=443
+            case "$typ" in
+                socks|vmess) skipped=$((skipped+1)); continue ;;
+            esac
+            total=$((total+1))
+            rc=0
+            if [ -n "$sni" ] && [ "$ip" = "$srv" ]; then
+                curl -s --interface "$WAN" -m 4 --resolve "$sni:$prt:$ip" -o /dev/null "https://$sni:$prt/" 2>/dev/null || rc=$?
+            else
+                curl -s --interface "$WAN" -m 4 -o /dev/null "https://$srv:$prt/" 2>/dev/null || rc=$?
+            fi
+            case "$rc" in
+                35|56|60|0) alive="$alive $srv" ;;
+            esac
+        done
+        log "MATRIX" "TCP-OK из $total:$alive${skipped:+ (пропущено socks/vmess/мостовых: $skipped)}"
+    fi
+fi
+
+# ── 5.5 Xray-мост (19.11): оживает, если конфиг есть, а процесс пал ────────
+# ── 5.4 UNPIN-советчик (19.11 F): при ручном пине проверяем пул реальным трафиком ──
+if [ -f /tmp/api-pin.man ] && [ -x /opt/etc/unpin-check.sh ]; then
+  sh /opt/etc/unpin-check.sh
+fi
+
+XRAY_LOG=/tmp/xray-bridge.log
+if [ -f "$XRAY_LOG" ] && [ ! -L "$XRAY_LOG" ]; then
+  xray_log_kb=$(du -k "$XRAY_LOG" 2>/dev/null | awk 'NR == 1 {print $1}')
+  if [ "${xray_log_kb:-0}" -gt 1024 ]; then
+    # усекаем В МЕСТО (cat > file), а не через mv: Xray держит открытый fd на этот
+    # файл, при mv он продолжил бы писать в отвязанный inode и новый лог остался бы пустым
+    tail -c 524288 "$XRAY_LOG" > "$XRAY_LOG.tmp" 2>/dev/null &&
+      cat "$XRAY_LOG.tmp" > "$XRAY_LOG" 2>/dev/null && rm -f "$XRAY_LOG.tmp"
+    log "XRAY" "лог усечён до 512 КиБ (был > 1 МиБ)"
+  fi
+fi
+
+# ── 5.6 чистка /tmp (20.11): только заведомый мусор, по явным шаблонам ─────
+# /tmp — tmpfs 117,9 МиБ: sing-box 73,8 + xray 34,6 = 108,4 МиБ, свободно ~5 МиБ.
+# Лишнее — архивы прошлых загрузок и осиротевшие логи. НЕ трогаем: sing-box, xray,
+# run, lock, sb-cache.db, config-legacy.json (его генерирует init при старте на 1.12),
+# флаги governor'а (subhub.*), api-pin*, subhub-cooldown.
+for junk in /tmp/sb14.tgz /tmp/sing-box.bak /tmp/xray-tpde.log /tmp/sb14.tar.gz /tmp/xray-bridge.log.1; do
+    if [ -f "$junk" ]; then
+        rm -f "$junk"
+        log "CLEANUP" "удалён мусор /tmp: $junk"
+    fi
+done
+if [ -f /etc/sing-box/xray-bridge.json ] && [ -x /tmp/xray ]; then
+  if ! pidof xray >/dev/null 2>&1; then
+    IF=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
+    [ -n "$IF" ] && sed -i "s|\"interface\": \"[^\"]*\"|\"interface\": \"$IF\"|" /etc/sing-box/xray-bridge.json
+    /tmp/xray run -c /etc/sing-box/xray-bridge.json >> "$XRAY_LOG" 2>&1 &
+    sleep 3
+    # 08.12: ложная тревога если xray стартовал но не успел зарегистрироваться в pidof за 2 с
+    # увеличен sleep до 3 с; дополнительно проверяем что процесс жив через /proc
+    xpid=$(pidof xray 2>/dev/null | awk '{print $1}')
+    if [ -n "$xpid" ] && [ -d "/proc/$xpid" ]; then
+      log "XRAY" "мост поднят (pid $xpid)"
+    else
+      log "ERROR" "xray-мост не стартовал — см /tmp/xray-bridge.log"
+    fi
+  fi
+fi
+
+# ── 6. уборка осиротевших ТЕСТОВЫХ инстансов sing-box ────────
+# diag-ax3000.py nodes/udp поднимают временный sing-box (run -c /tmp/dp/...).
+# При обрыве SSH trap EXIT не срабатывает — процесс остаётся жить (инцидент 16.11).
+# Убиваем только тестовые (путь /tmp/) и только если им больше 10 минут —
+# свежий прогон diag не трогаем.
+UP=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)
+NOW=$(date +%s)
+for pid in $(ps | grep 'run -c /tmp/' | grep -v grep | awk '{print $1}'); do
+    [ -r "/proc/$pid/stat" ] || continue
+    ticks=$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)
+    [ -n "$ticks" ] || continue
+    age=$(( NOW - (UP - ticks / 100) ))
+    if [ "$age" -gt 600 ]; then
+        if kill -9 "$pid" 2>/dev/null; then
+            log "CLEANUP" "убит осиротевший тестовый sing-box pid=$pid возраст $age s"
+        fi
+    fi
+done
+
+
+# ── 7. защита основного sing-box от OOM-killer (20.11) ──────────────────────
+# Инцидент 20.11, 01:52 и 03:05: Linux OOM-killer УБИЛ основной sing-box
+# (dmesg: 'oom-kill:constraint=CONSTRAINT_NONE ... task=sing-box'), потому что на
+# Jeton 241 МБ RAM + zram-swap 119 МБ, и он — самый крупный процесс. Юзер терял
+# интернет до срабатывания governor'а. Ставим oom_score_adj=-1000: при нехватке
+# памяти ядро будет убивать ТЕМАТИЧЕСКИЙ (тестовый) процесс, а не боевой.
+# Проверено: oom_score боевого = 749, с adj=-1000 он станет 0 (защищён).
+# С 26.11 защищаем ТОЛЬКО боевой инстанс: раньше цикл ставил -1000 и пробным (run -c /tmp/...),
+# обнуляя их собственную защиту oom_score_adj=1000 (правило №11) — при OOM ядро не могло выбрать
+# жертвой пробный. (Стартовая защита с первой секунды — в /etc/init.d/sing-box.)
+for p in $(main_pid); do
+  cur=$(cat /proc/$p/oom_score_adj 2>/dev/null)
+  [ "$cur" = "-1000" ] && continue
+  if echo -1000 > /proc/$p/oom_score_adj 2>/dev/null; then
+    log "OOM" "основной sing-box pid=$p защищён от OOM-killer (oom_score_adj=-1000, был $cur)"
+  fi
+done
+
+# ── 9. суточный дайджест (19.11 G): в первый тик новых суток собираем вчерашний день ──
+# 26.11: блок был мёртвым кодом — перед ним стоял exit 0 (дайджесты не писались никогда).
+if [ "$(date +%H%M)" = "0000" ] && [ ! -f /tmp/.digest-done-$(date +%F) ]; then
+  touch /tmp/.digest-done-$(date +%F)
+  TODAY=$(date +%F)
+  Y=$(awk -v t="$TODAY" '$1 != "" && $1 < t {print $1}' "$LOG" | tail -1)
+  [ -n "$Y" ] || Y="$TODAY"
+  D="/opt/var/log/subhub/digest-$Y.txt"
+  {
+    echo "═══ Дайджест $Y (роутер Jeton) ═══"
+    # события-сообщения governor'а и события-теги ватчдога считаются по-разному
+    for ev in API-SWITCH API-RESWITCH API-RELEASE API-RECOVER API-HOLD API-OPENAI UNPIN-READY EMERGENCY DEMOTE; do
+      n=$(awk -v d="$Y" -v e="$ev" '$1==d && index($0,e)>0' "$LOG" | wc -l)
+      echo "  $ev: $n"
+    done
+    for ev in STUCK RESTART START OOM INIT XRAY CHANNEL CLEANUP; do
+      n=$(awk -v d="$Y" -v e="$ev" '$1==d && index($0,"[" e "]")>0' "$LOG" | wc -l)
+      echo "  [$ev]: $n"
+    done
+    echo "  ERROR-строк: $(awk -v d="$Y" '$1==d && index($0,"ERROR")>0' "$LOG" | wc -l)"
+    echo "  пул на конец дня: $(grep 'ИТОГ' "$LOG" | tail -1)"
+  } > "$D"
+  log "DIGEST: суточный отчёт сохранён ($D)"
+fi
+exit 0

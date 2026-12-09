@@ -1,0 +1,12 @@
+* * * * * /opt/etc/subhub-pool
+*/5 * * * * /opt/etc/dns-pool.sh
+*/5 * * * * /opt/etc/sb-fallback daemon >/dev/null 2>&1
+*/5 * * * * /opt/etc/subhub
+*/5 * * * * sh /etc/sing-box/discord-udp.sh
+17 */6 * * * /opt/etc/sub-sync.sh apply >/dev/null 2>&1
+*/10 * * * * /opt/etc/sb-learn tick >/dev/null 2>&1
+* * * * * /opt/etc/sb-learn observe >/dev/null 2>&1
+*/10 * * * * /opt/etc/sb-learn evaluate >/dev/null 2>&1
+0 * * * * /opt/etc/sb-seed >/dev/null 2>&1
+30 6 * * * /opt/etc/ru-blocked-refresh >/dev/null 2>&1
+4 23 * * * sh /etc/sing-box/restore114.sh

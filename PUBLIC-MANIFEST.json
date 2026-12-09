@@ -1,0 +1,910 @@
+{
+  "generated_at": "2026-12-10 02:58:56",
+  "source_commit": "0053b5967995863be0bf5eae7fe6709d3a00d1fc",
+  "excluded": [
+    {
+      "path": "out/ (кроме rulesets-заглушек)",
+      "why": "локальное состояние и секреты: подписки, ключи нод, hwid, креды моста"
+    },
+    {
+      "path": "docs/JOURNAL.md",
+      "why": "личная хроника инцидентов: IP, пароли, нюансы сети"
+    },
+    {
+      "path": "docs/STATUS-*.md",
+      "why": "журналы ночных смен"
+    },
+    {
+      "path": "AGENTS.md",
+      "why": "внутренняя карта и правила проекта: IP, пароли роутеров"
+    },
+    {
+      "path": "catalog.md",
+      "why": "внутренний указатель файлов проекта"
+    },
+    {
+      "path": "SOURCES.md",
+      "why": "переезжает в docs/SOURCES.md (правленная копия)"
+    },
+    {
+      "path": "clone-core.py",
+      "why": "пароль роутера родителей, специфика их сети"
+    },
+    {
+      "path": "monitor/monitor-ax3000.py",
+      "why": "наш дежурный с паролем и путями"
+    },
+    {
+      "path": "office/",
+      "why": "другая площадка"
+    },
+    {
+      "path": "phones/",
+      "why": "личные устройства"
+    },
+    {
+      "path": "tests/test_restore114_upload.py",
+      "why": "нужны локальные бинари ядра (slim/official) — в публичном репо их нет"
+    },
+    {
+      "path": "keenetic/",
+      "why": "чужой роутер и его паспорт"
+    },
+    {
+      "path": "office/",
+      "why": "другая площадка"
+    },
+    {
+      "path": "phones/",
+      "why": "личные устройства"
+    },
+    {
+      "path": "handoff-xkeen-sysadmin/",
+      "why": "внутренний handoff по Keenetic"
+    },
+    {
+      "path": "_archive/",
+      "why": "устаревшее: выгрузки подписок с ключами, одноразовые скрипты"
+    },
+    {
+      "path": ".playwright-mcp/",
+      "why": "логи браузерных сессий"
+    },
+    {
+      "path": ".zcode/",
+      "why": "планы сессий"
+    },
+    {
+      "path": ".work/",
+      "why": "временное"
+    },
+    {
+      "path": "tools/adb*.exe, tools/*.dll, tools/yt-subs/",
+      "why": "чужие бинарники и не относящиеся к стеку утилиты"
+    },
+    {
+      "path": "plakat-vip-6*.jpg, web-board-home-desktop.png",
+      "why": "личные фото и скриншоты"
+    },
+    {
+      "path": "web-board-HANDOFF.md",
+      "why": "внутренний документ с нашим IP и паролем"
+    },
+    {
+      "path": "xkeen-04_outbounds.json",
+      "why": "outbound'ы Keenetic с кредами"
+    }
+  ],
+  "files": [
+    {
+      "src": "user-ax3000.json",
+      "dst": "user-ax3000.json",
+      "bytes": 5581,
+      "sha256": "5996709490cd2649"
+    },
+    {
+      "src": "user-ax3000.json",
+      "dst": "ax3000-config.json",
+      "bytes": 5581,
+      "sha256": "5996709490cd2649"
+    },
+    {
+      "src": "add-subscription.py",
+      "dst": "add-subscription.py",
+      "bytes": 27195,
+      "sha256": "13bb7fd2154aa59b"
+    },
+    {
+      "src": "build-rulesets.py",
+      "dst": "build-rulesets.py",
+      "bytes": 24861,
+      "sha256": "97e8a15b8dadadef"
+    },
+    {
+      "src": "router_files.py",
+      "dst": "router_files.py",
+      "bytes": 3045,
+      "sha256": "77378b3314422bec"
+    },
+    {
+      "src": "deploy-ax3000.py",
+      "dst": "deploy-ax3000.py",
+      "bytes": 25910,
+      "sha256": "5556f59b6513e431"
+    },
+    {
+      "src": "dry-run-config.py",
+      "dst": "dry-run-config.py",
+      "bytes": 11085,
+      "sha256": "0b4de3fee7de4fad"
+    },
+    {
+      "src": "dry-run-pc.py",
+      "dst": "dry-run-pc.py",
+      "bytes": 8881,
+      "sha256": "3694d7c9da44cf3a"
+    },
+    {
+      "src": "diag-ax3000.py",
+      "dst": "diag-ax3000.py",
+      "bytes": 70819,
+      "sha256": "69357bff409535a0"
+    },
+    {
+      "src": "push-router-scripts.py",
+      "dst": "push-router-scripts.py",
+      "bytes": 5384,
+      "sha256": "4244a8e9dce821c9"
+    },
+    {
+      "src": "push-ruleset.py",
+      "dst": "push-ruleset.py",
+      "bytes": 5395,
+      "sha256": "49609c375e5554e8"
+    },
+    {
+      "src": "setup-core.py",
+      "dst": "setup-core.py",
+      "bytes": 24440,
+      "sha256": "e3bc267d0e0bb4e7"
+    },
+    {
+      "src": "restore114-upload.py",
+      "dst": "restore114-upload.py",
+      "bytes": 19967,
+      "sha256": "f67d5f7c7a785db9"
+    },
+    {
+      "src": "restore114.bat",
+      "dst": "restore114.bat",
+      "bytes": 272,
+      "sha256": "0eca6185b2a9da7a"
+    },
+    {
+      "src": "upload-tpws.py",
+      "dst": "upload-tpws.py",
+      "bytes": 5740,
+      "sha256": "de19ccc3a5b972bf"
+    },
+    {
+      "src": "split-mode.py",
+      "dst": "split-mode.py",
+      "bytes": 9008,
+      "sha256": "e7179bb69427dc1d"
+    },
+    {
+      "src": "verify-split.py",
+      "dst": "verify-split.py",
+      "bytes": 3578,
+      "sha256": "dd497935eb340e5b"
+    },
+    {
+      "src": "pull-rotated.py",
+      "dst": "pull-rotated.py",
+      "bytes": 6418,
+      "sha256": "475082019ea61a14"
+    },
+    {
+      "src": "rotation_sync.py",
+      "dst": "rotation_sync.py",
+      "bytes": 7845,
+      "sha256": "6712fbd31ed3807e"
+    },
+    {
+      "src": "build-xray-bridge.py",
+      "dst": "build-xray-bridge.py",
+      "bytes": 9116,
+      "sha256": "32c7d33f58b02b23"
+    },
+    {
+      "src": "prune-nodes.py",
+      "dst": "prune-nodes.py",
+      "bytes": 3663,
+      "sha256": "4b9916f852572e0e"
+    },
+    {
+      "src": "add-native-copies.py",
+      "dst": "add-native-copies.py",
+      "bytes": 3578,
+      "sha256": "d99fad963d24e5e7"
+    },
+    {
+      "src": "clash-snap.py",
+      "dst": "clash-snap.py",
+      "bytes": 6956,
+      "sha256": "0797cb1c28b2e566"
+    },
+    {
+      "src": "web-board.py",
+      "dst": "web-board.py",
+      "bytes": 81972,
+      "sha256": "dd6e65a742511dbf"
+    },
+    {
+      "src": "web-board.bat",
+      "dst": "web-board.bat",
+      "bytes": 169,
+      "sha256": "5264db1b84ecf257"
+    },
+    {
+      "src": "fix-all.bat",
+      "dst": "fix-all.bat",
+      "bytes": 862,
+      "sha256": "62ea65fb6632b421"
+    },
+    {
+      "src": "diag.bat",
+      "dst": "diag.bat",
+      "bytes": 1754,
+      "sha256": "d743b9ffbc3007af"
+    },
+    {
+      "src": "diag-chain.sh",
+      "dst": "diag-chain.sh",
+      "bytes": 1184,
+      "sha256": "995938fd3b0d9059"
+    },
+    {
+      "src": "diag-log-24h.sh",
+      "dst": "diag-log-24h.sh",
+      "bytes": 1955,
+      "sha256": "e7743d42f76c55a1"
+    },
+    {
+      "src": "tools\\build-slim-core.ps1",
+      "dst": "build-slim-core.ps1",
+      "bytes": 8783,
+      "sha256": "6b09903645937fff"
+    },
+    {
+      "src": "monitor\\watch-rungate.py",
+      "dst": "watch-rungate.py",
+      "bytes": 17762,
+      "sha256": "affbbff83372eaa9"
+    },
+    {
+      "src": "monitor\\watch-task.ps1",
+      "dst": "watch-task.ps1",
+      "bytes": 3092,
+      "sha256": "bf985da70009f886"
+    },
+    {
+      "src": "reserve\\refresh-sources.json",
+      "dst": "refresh-sources.json",
+      "bytes": 8008,
+      "sha256": "08a9835347c99afc"
+    },
+    {
+      "src": "reserve\\refresh-reserve.py",
+      "dst": "refresh-reserve.py",
+      "bytes": 19659,
+      "sha256": "861b1405d46b0d24"
+    },
+    {
+      "src": "reserve\\add-freenodes.py",
+      "dst": "add-freenodes.py",
+      "bytes": 26136,
+      "sha256": "9005165313ecf80f"
+    },
+    {
+      "src": "reserve\\probe-free-nodes.py",
+      "dst": "probe-free-nodes.py",
+      "bytes": 44408,
+      "sha256": "130a4d8d051aed66"
+    },
+    {
+      "src": "out\\FINAL\\rulesets\\user-tunnel.json",
+      "dst": "user-tunnel.json",
+      "bytes": 788,
+      "sha256": "7aacdfc4c170857d"
+    },
+    {
+      "src": "out\\FINAL\\rulesets\\user-direct.json",
+      "dst": "user-direct.json",
+      "bytes": 1407,
+      "sha256": "0d4c27a984d19172"
+    },
+    {
+      "src": "out\\FINAL\\rulesets\\ads-allow.json",
+      "dst": "ads-allow.json",
+      "bytes": 144,
+      "sha256": "75c8adfe5082cb1c"
+    },
+    {
+      "src": "out\\FINAL\\rulesets\\learned-direct.json",
+      "dst": "learned-direct.json",
+      "bytes": 91,
+      "sha256": "f88bb43227ba677e"
+    },
+    {
+      "src": "out\\FINAL\\rulesets\\learned-tunnel.json",
+      "dst": "learned-tunnel.json",
+      "bytes": 91,
+      "sha256": "f88bb43227ba677e"
+    },
+    {
+      "src": "out\\FINAL\\rulesets\\learned-tunnel-ip.json",
+      "dst": "learned-tunnel-ip.json",
+      "bytes": 84,
+      "sha256": "7af9768e19e8650d"
+    },
+    {
+      "src": "out\\FINAL\\rulesets\\tunnel-default.json",
+      "dst": "tunnel-default.json",
+      "bytes": 277,
+      "sha256": "4831a2a60a77807b"
+    },
+    {
+      "src": "out\\FINAL\\rulesets\\zapret-direct.json",
+      "dst": "zapret-direct.json",
+      "bytes": 97,
+      "sha256": "e6476e3021c605ba"
+    },
+    {
+      "src": "jeton\\crontab",
+      "dst": "crontab",
+      "bytes": 548,
+      "sha256": "78e5b36c4fc3c5d7"
+    },
+    {
+      "src": "jeton\\discord-udp.sh",
+      "dst": "discord-udp.sh",
+      "bytes": 2989,
+      "sha256": "ccb09397c4d2baf9"
+    },
+    {
+      "src": "jeton\\dns-pool.sh",
+      "dst": "dns-pool.sh",
+      "bytes": 19104,
+      "sha256": "b90fcf0330ca35ae"
+    },
+    {
+      "src": "jeton\\jsonflat.awk",
+      "dst": "jsonflat.awk",
+      "bytes": 4103,
+      "sha256": "826941db736bf1b2"
+    },
+    {
+      "src": "jeton\\nodecheck.sh",
+      "dst": "nodecheck.sh",
+      "bytes": 5335,
+      "sha256": "972eb0b9c3109fd8"
+    },
+    {
+      "src": "jeton\\rc.local",
+      "dst": "rc.local",
+      "bytes": 4759,
+      "sha256": "b7a456fb2c9e31fc"
+    },
+    {
+      "src": "jeton\\restore114.sh",
+      "dst": "restore114.sh",
+      "bytes": 9941,
+      "sha256": "997641c90e9132fd"
+    },
+    {
+      "src": "jeton\\ru-blocked-refresh",
+      "dst": "ru-blocked-refresh",
+      "bytes": 1479,
+      "sha256": "91e3caf77da5b6d8"
+    },
+    {
+      "src": "jeton\\sb-fallback",
+      "dst": "sb-fallback",
+      "bytes": 32378,
+      "sha256": "4c6bb898863b9db1"
+    },
+    {
+      "src": "jeton\\sb-learn",
+      "dst": "sb-learn",
+      "bytes": 72347,
+      "sha256": "53fee373c9d46316"
+    },
+    {
+      "src": "jeton\\sb-seed",
+      "dst": "sb-seed",
+      "bytes": 6340,
+      "sha256": "852cc417bfd07a1f"
+    },
+    {
+      "src": "jeton\\sing-box.init",
+      "dst": "sing-box.init",
+      "bytes": 3966,
+      "sha256": "934aa8072d3d694a"
+    },
+    {
+      "src": "jeton\\sub-rotate.sh",
+      "dst": "sub-rotate.sh",
+      "bytes": 25422,
+      "sha256": "d500995298d05e44"
+    },
+    {
+      "src": "jeton\\sub-sync.sh",
+      "dst": "sub-sync.sh",
+      "bytes": 18006,
+      "sha256": "01d03c18964b48eb"
+    },
+    {
+      "src": "jeton\\unpin-check.sh",
+      "dst": "unpin-check.sh",
+      "bytes": 1686,
+      "sha256": "34155c7626b90389"
+    },
+    {
+      "src": "jeton\\subhub",
+      "dst": "subhub",
+      "bytes": 23381,
+      "sha256": "1c2d63a9585b326c"
+    },
+    {
+      "src": "jeton\\subhub-pool",
+      "dst": "subhub-pool",
+      "bytes": 58925,
+      "sha256": "32b94796a61e482a"
+    },
+    {
+      "src": "jeton\\zapret.hostlist",
+      "dst": "zapret.hostlist",
+      "bytes": 704,
+      "sha256": "93f7e2f645dba76e"
+    },
+    {
+      "src": "jeton\\zapret.nft",
+      "dst": "zapret.nft",
+      "bytes": 1253,
+      "sha256": "a4b4e2d5b7d27a87"
+    },
+    {
+      "src": "jeton\\zapret.sh",
+      "dst": "zapret.sh",
+      "bytes": 26778,
+      "sha256": "3f75dd06fa660c81"
+    },
+    {
+      "src": "tests\\dnspool-mock\\bin\\curl",
+      "dst": "curl",
+      "bytes": 1224,
+      "sha256": "f212aa05ebf96bd2"
+    },
+    {
+      "src": "tests\\dnspool-mock\\bin\\drill",
+      "dst": "drill",
+      "bytes": 1619,
+      "sha256": "082ccd53ac5eb864"
+    },
+    {
+      "src": "tests\\dnspool-mock\\bin\\nslookup",
+      "dst": "nslookup",
+      "bytes": 286,
+      "sha256": "9a9a8b3b86b7650e"
+    },
+    {
+      "src": "tests\\dnspool-mock\\bin\\ping",
+      "dst": "ping",
+      "bytes": 370,
+      "sha256": "a721ac5f49d0d3cf"
+    },
+    {
+      "src": "tests\\dnspool-mock\\bin\\sing-box",
+      "dst": "sing-box",
+      "bytes": 239,
+      "sha256": "3808bd5e65d53c72"
+    },
+    {
+      "src": "tests\\dnspool-mock\\bin\\timeout",
+      "dst": "timeout",
+      "bytes": 118,
+      "sha256": "6b131a54c98556fc"
+    },
+    {
+      "src": "tests\\fallback-mock\\bin\\curl",
+      "dst": "curl",
+      "bytes": 847,
+      "sha256": "aff2c2d5cc69f8be"
+    },
+    {
+      "src": "tests\\fallback-mock\\bin\\ip",
+      "dst": "ip",
+      "bytes": 403,
+      "sha256": "aef7f68b182e8b2e"
+    },
+    {
+      "src": "tests\\fallback-mock\\bin\\logread",
+      "dst": "logread",
+      "bytes": 1448,
+      "sha256": "ca38819a07fe5b5c"
+    },
+    {
+      "src": "tests\\fallback-mock\\bin\\nft",
+      "dst": "nft",
+      "bytes": 2206,
+      "sha256": "881f419ddef6cf7b"
+    },
+    {
+      "src": "tests\\fallback-mock\\bin\\nslookup",
+      "dst": "nslookup",
+      "bytes": 424,
+      "sha256": "e329c19333aea336"
+    },
+    {
+      "src": "tests\\fallback-mock\\bin\\ping",
+      "dst": "ping",
+      "bytes": 120,
+      "sha256": "bc440b957b471621"
+    },
+    {
+      "src": "tests\\gov-mock\\bin\\curl",
+      "dst": "curl",
+      "bytes": 8209,
+      "sha256": "0fc03bb14ef0a72f"
+    },
+    {
+      "src": "tests\\gov-mock\\bin\\ip",
+      "dst": "ip",
+      "bytes": 76,
+      "sha256": "f75f6d05d0d2aaf0"
+    },
+    {
+      "src": "tests\\gov-mock\\bin\\logread",
+      "dst": "logread",
+      "bytes": 196,
+      "sha256": "adc4185faf6495ef"
+    },
+    {
+      "src": "tests\\gov-mock\\bin\\netstat",
+      "dst": "netstat",
+      "bytes": 190,
+      "sha256": "c09804164b93550a"
+    },
+    {
+      "src": "tests\\gov-mock\\bin\\nslookup",
+      "dst": "nslookup",
+      "bytes": 118,
+      "sha256": "b9644c3d28bd3b9c"
+    },
+    {
+      "src": "tests\\gov-mock\\bin\\pidof",
+      "dst": "pidof",
+      "bytes": 47,
+      "sha256": "69123a07cd98fe69"
+    },
+    {
+      "src": "tests\\gov-mock\\bin\\ping",
+      "dst": "ping",
+      "bytes": 255,
+      "sha256": "eb7013257fad352e"
+    },
+    {
+      "src": "tests\\gov-mock\\bin\\sing-box",
+      "dst": "sing-box",
+      "bytes": 105,
+      "sha256": "496ff7440484f911"
+    },
+    {
+      "src": "tests\\gov-mock\\bin\\sleep",
+      "dst": "sleep",
+      "bytes": 86,
+      "sha256": "cd5f85ee3415a88f"
+    },
+    {
+      "src": "tests\\learn-mock\\bin\\curl",
+      "dst": "curl",
+      "bytes": 2680,
+      "sha256": "e8df64d86898de3b"
+    },
+    {
+      "src": "tests\\learn-mock\\bin\\ip",
+      "dst": "ip",
+      "bytes": 157,
+      "sha256": "34f779613169945a"
+    },
+    {
+      "src": "tests\\learn-mock\\bin\\sing-box",
+      "dst": "sing-box",
+      "bytes": 389,
+      "sha256": "2203b4d5ca4272b1"
+    },
+    {
+      "src": "tests\\subrotate-mock\\bin\\curl",
+      "dst": "curl",
+      "bytes": 614,
+      "sha256": "6ec751fed5a3d5d5"
+    },
+    {
+      "src": "tests\\subrotate-mock\\bin\\sing-box",
+      "dst": "sing-box",
+      "bytes": 242,
+      "sha256": "fbc7d448081411db"
+    },
+    {
+      "src": "tests\\subrotate-mock\\bin\\xray",
+      "dst": "xray",
+      "bytes": 493,
+      "sha256": "01a72c7e180ed78d"
+    },
+    {
+      "src": "tests\\subrotate-mock\\fix\\config.json",
+      "dst": "config.json",
+      "bytes": 3302,
+      "sha256": "1c4efb85a00d8695"
+    },
+    {
+      "src": "tests\\subrotate-mock\\fix\\raw.prova",
+      "dst": "raw.prova",
+      "bytes": 312,
+      "sha256": "f487c970f501105e"
+    },
+    {
+      "src": "tests\\subrotate-mock\\fix\\raw.provb",
+      "dst": "raw.provb",
+      "bytes": 382,
+      "sha256": "2764f82ff973de8f"
+    },
+    {
+      "src": "tests\\subrotate-mock\\fix\\raw.provc",
+      "dst": "raw.provc",
+      "bytes": 480,
+      "sha256": "e82085d95b4a774e"
+    },
+    {
+      "src": "tests\\subrotate-mock\\fix\\xray-bridge.json",
+      "dst": "xray-bridge.json",
+      "bytes": 3084,
+      "sha256": "d36b35d77c11ff06"
+    },
+    {
+      "src": "tests\\subrotate-mock\\world.sh",
+      "dst": "world.sh",
+      "bytes": 1746,
+      "sha256": "4e370d3a6e7fa035"
+    },
+    {
+      "src": "tests\\subsync-mock\\bin\\curl",
+      "dst": "curl",
+      "bytes": 1399,
+      "sha256": "d09f17764f1abc8d"
+    },
+    {
+      "src": "tests\\test-ads-ruleset.py",
+      "dst": "test-ads-ruleset.py",
+      "bytes": 6510,
+      "sha256": "411849316d8d8991"
+    },
+    {
+      "src": "tests\\test-dns-pool.sh",
+      "dst": "test-dns-pool.sh",
+      "bytes": 17280,
+      "sha256": "364e6fa0e39770dc"
+    },
+    {
+      "src": "tests\\test-rc-local.sh",
+      "dst": "test-rc-local.sh",
+      "bytes": 5176,
+      "sha256": "5c81156e46439763"
+    },
+    {
+      "src": "tests\\test-restore114.sh",
+      "dst": "test-restore114.sh",
+      "bytes": 3060,
+      "sha256": "4c90146a8195f5f8"
+    },
+    {
+      "src": "tests\\test-sb-fallback.sh",
+      "dst": "test-sb-fallback.sh",
+      "bytes": 22322,
+      "sha256": "51e277b337c0bc91"
+    },
+    {
+      "src": "tests\\test-sb-learn.sh",
+      "dst": "test-sb-learn.sh",
+      "bytes": 37961,
+      "sha256": "f272e82a5d273a5e"
+    },
+    {
+      "src": "tests\\test-sub-rotate.sh",
+      "dst": "test-sub-rotate.sh",
+      "bytes": 20377,
+      "sha256": "afef30437bcc6bb5"
+    },
+    {
+      "src": "tests\\test-sub-sync.sh",
+      "dst": "test-sub-sync.sh",
+      "bytes": 15357,
+      "sha256": "ee2999d19aaeb5dd"
+    },
+    {
+      "src": "tests\\test-subhub-pool.sh",
+      "dst": "test-subhub-pool.sh",
+      "bytes": 32750,
+      "sha256": "b3c35afd6f2cf5fd"
+    },
+    {
+      "src": "tests\\test-zapret.sh",
+      "dst": "test-zapret.sh",
+      "bytes": 22134,
+      "sha256": "b6e40729dd67493e"
+    },
+    {
+      "src": "tests\\test_add_native_copies.py",
+      "dst": "test_add_native_copies.py",
+      "bytes": 2400,
+      "sha256": "e4e433790ef437d8"
+    },
+    {
+      "src": "tests\\test_build_slim_core.py",
+      "dst": "test_build_slim_core.py",
+      "bytes": 2463,
+      "sha256": "69903d781c1cae14"
+    },
+    {
+      "src": "tests\\test_clash_snap.py",
+      "dst": "test_clash_snap.py",
+      "bytes": 3974,
+      "sha256": "9c69690f4d9a59ce"
+    },
+    {
+      "src": "tests\\test_deploy_rulesets.py",
+      "dst": "test_deploy_rulesets.py",
+      "bytes": 5706,
+      "sha256": "02978d8948903809"
+    },
+    {
+      "src": "tests\\test_diag_health.py",
+      "dst": "test_diag_health.py",
+      "bytes": 6598,
+      "sha256": "df928f548c935f45"
+    },
+    {
+      "src": "tests\\test_dry_run_pc.py",
+      "dst": "test_dry_run_pc.py",
+      "bytes": 3178,
+      "sha256": "f23a28d31b4303a4"
+    },
+    {
+      "src": "tests\\test_prune_nodes.py",
+      "dst": "test_prune_nodes.py",
+      "bytes": 2038,
+      "sha256": "67f5e36b4f5ba04e"
+    },
+    {
+      "src": "tests\\test_push_ruleset.py",
+      "dst": "test_push_ruleset.py",
+      "bytes": 1372,
+      "sha256": "137c8b92c4ab2843"
+    },
+    {
+      "src": "tests\\test_rotation_sync.py",
+      "dst": "test_rotation_sync.py",
+      "bytes": 10440,
+      "sha256": "74b936c39979de52"
+    },
+    {
+      "src": "tests\\test_upload_tpws.py",
+      "dst": "test_upload_tpws.py",
+      "bytes": 5192,
+      "sha256": "7599211ba5c12dc1"
+    },
+    {
+      "src": "tests\\test_web_board.py",
+      "dst": "test_web_board.py",
+      "bytes": 6777,
+      "sha256": "c20009ff9281e582"
+    },
+    {
+      "src": "tests\\zapret-mock\\bin\\ip",
+      "dst": "ip",
+      "bytes": 265,
+      "sha256": "0f2df87f2ef0cc2b"
+    },
+    {
+      "src": "tests\\zapret-mock\\bin\\netstat",
+      "dst": "netstat",
+      "bytes": 374,
+      "sha256": "876de76202c9a595"
+    },
+    {
+      "src": "tests\\zapret-mock\\bin\\nft",
+      "dst": "nft",
+      "bytes": 1311,
+      "sha256": "a5e678a4268837d3"
+    },
+    {
+      "src": "tests\\zapret-mock\\bin\\nslookup",
+      "dst": "nslookup",
+      "bytes": 349,
+      "sha256": "717c297179dd40ad"
+    },
+    {
+      "src": "tests\\zapret-mock\\bin\\start-stop-daemon",
+      "dst": "start-stop-daemon",
+      "bytes": 632,
+      "sha256": "3743f34eff783536"
+    },
+    {
+      "src": "tests\\zapret-mock\\bin\\tpws",
+      "dst": "tpws",
+      "bytes": 527,
+      "sha256": "b7ab459412553ba2"
+    },
+    {
+      "src": "public\\.gitattributes",
+      "dst": ".gitattributes",
+      "bytes": 177,
+      "sha256": "f17bc0cbeda5cfa6"
+    },
+    {
+      "src": "public\\.gitignore",
+      "dst": ".gitignore",
+      "bytes": 796,
+      "sha256": "831b290c74612949"
+    },
+    {
+      "src": "public\\docs\\ARCHITECTURE.md",
+      "dst": "ARCHITECTURE.md",
+      "bytes": 15029,
+      "sha256": "f787af7c908146a4"
+    },
+    {
+      "src": "public\\docs\\FREE-NODES.md",
+      "dst": "FREE-NODES.md",
+      "bytes": 9849,
+      "sha256": "e7e7746512746af3"
+    },
+    {
+      "src": "public\\docs\\INSTALL.md",
+      "dst": "INSTALL.md",
+      "bytes": 12371,
+      "sha256": "dc84c8591b48a753"
+    },
+    {
+      "src": "public\\docs\\SUBSCRIPTIONS.md",
+      "dst": "SUBSCRIPTIONS.md",
+      "bytes": 11161,
+      "sha256": "36cf948be88633bd"
+    },
+    {
+      "src": "public\\docs\\TROUBLESHOOTING.md",
+      "dst": "TROUBLESHOOTING.md",
+      "bytes": 14960,
+      "sha256": "ccc92cc006801786"
+    },
+    {
+      "src": "public\\LICENSE",
+      "dst": "LICENSE",
+      "bytes": 1065,
+      "sha256": "74a96a772e26d7f7"
+    },
+    {
+      "src": "public\\NOTICE.md",
+      "dst": "NOTICE.md",
+      "bytes": 2204,
+      "sha256": "c33ee35eb107ec03"
+    },
+    {
+      "src": "public\\README.md",
+      "dst": "README.md",
+      "bytes": 6606,
+      "sha256": "862a01c76d2a4260"
+    }
+  ]
+}

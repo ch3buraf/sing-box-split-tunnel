@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# mock timeout: продолжительность игнорируем
+dur="$1"; shift
+exec "$@"
