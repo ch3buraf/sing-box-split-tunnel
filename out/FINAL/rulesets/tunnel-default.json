@@ -1,0 +1,27 @@
+{
+ "version": 3,
+ "rules": [
+  {
+   "domain_suffix": [
+    ".com",
+    ".io",
+    ".ai",
+    ".net",
+    ".org",
+    ".app",
+    ".dev",
+    ".co",
+    ".me",
+    ".gg",
+    ".tv",
+    ".xyz",
+    ".cloud",
+    ".info",
+    ".so",
+    ".to",
+    ".sh",
+    ".ly"
+   ]
+  }
+ ]
+}

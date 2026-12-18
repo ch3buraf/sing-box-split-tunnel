@@ -1,0 +1,68 @@
+{
+  "version": 3,
+  "rules": [
+    {
+      "domain_suffix": [
+        "steampowered.com",
+        "steamcommunity.com",
+        "steamgames.com",
+        "steamusercontent.com",
+        "steamcontent.com",
+        "steamstatic.com",
+        "steamserver.net",
+        "steam-chat.com",
+        "valvesoftware.com",
+        "akamaihd.net",
+        "escapefromtarkov.com",
+        "battlestategames.com",
+        "battle.net",
+        "blizzard.com",
+        "riotgames.com",
+        "leagueoflegends.com",
+        "riotcdn.net",
+        "epicgames.com",
+        "epicgames.dev",
+        "ea.com",
+        "ubisoft.com",
+        "ubi.com",
+        "wargaming.net",
+        "faceit.com",
+        "reddit.com",
+        "redditstatic.com",
+        "redditmedia.com",
+        "redd.it",
+        "redditinc.com",
+        "reddituploads.com",
+        "reddit.map.fastly.net",
+        "styles.redditmedia.com",
+        "external-preview.redd.it",
+        "preview.redd.it",
+        "v.redd.it",
+        "i.redd.it",
+        "b.thumbs.redditmedia.com",
+        "eset.com",
+        "www.google.com",
+        "wparty.net"
+      ]
+    },
+    {
+      "domain_suffix": [
+        "tbank-online.com",
+        "tinkoff.com",
+        "alfabank.com",
+        "vtb.com",
+        "rosneft.com",
+        "ptsecurity.com"
+      ]
+    },
+    {
+      "domain_suffix": [
+        "vkuser.net",
+        "vk-portal.net",
+        "userapi.com",
+        "mycdn.me",
+        "vk-cdn.net"
+      ]
+    }
+  ]
+}
