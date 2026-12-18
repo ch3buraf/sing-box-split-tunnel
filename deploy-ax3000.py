@@ -43,22 +43,18 @@ RULESET_REMOTE = router_files.RULESETS_REMOTE
 
 # Файлы rule-set, которыми владеет роутер: деплой их НЕ затирает (правило 2 —
 # одна правда живёт в одном месте; здесь «место» — роутер).
-#   learned-*  — ведёт sb-learn (учит и забывает сам, 27.11);
-#   zapret-direct — ведёт /opt/etc/zapret.sh: скрипт сам переписывает файл при
-#   старте/остановке полосы. Деплой затирал его локальной заглушкой
-#   (domain_suffix: zapret-direct.invalid = «полоса выключена») — после любого
-#   деплоя конфига 10 доменов полосы (YouTube) уходили в тоннель, и полосу
-#   приходилось поднимать вручную (sh /opt/etc/zapret.sh stop; … start).
-ROUTER_OWNED_RULESETS = {
-    "zapret-direct": "zapret.sh",
-}
+#   learned-*  — ведёт sb-learn (учит и забывает сам, 27.11).
+# Трафик-профиль (10.12.2026): profile.db живёт в /opt/etc/sing-box-traffic/
+#   (не в /etc/sing-box/ — чтобы деплой не затирал накопленный профиль).
+#   mkdir -p /opt/etc/sing-box-traffic создаётся автоматически в tp_hourly()
+#   при первой выгрузке; ручное создание на роутере не нужно.
 
 
 def router_owned_owner(tag):
     """Кто ведёт живой файл rule-set'а на роутере (None — файл ведём мы, деплой заливает)."""
     if tag.startswith("learned-"):
         return "sb-learn"
-    return ROUTER_OWNED_RULESETS.get(tag)
+    return None
 
 
 def find_urltest(obj, tag="auto"):
@@ -281,18 +277,29 @@ def main():
                 return (os.path.getsize(srs) if os.path.isfile(srs) else os.path.getsize(js) * 28 // 100 + 1024) // 1024
             return os.path.getsize(js) // 1024
 
+        pending = []
+        for tag, remote, fmt in rulesets:
+            srs = os.path.join(RULESET_LOCAL, tag + ".srs")
+            if fmt == "binary" and not os.path.isfile(srs):
+                with open(os.path.join(RULESET_LOCAL, tag + ".json"), "rb") as source:
+                    digest = hashlib.md5(source.read()).hexdigest()
+                marker = remote.rsplit(".", 1)[0] + ".src.md5"
+                have, _ = run(f"[ -s {remote} ] && cat {marker} 2>/dev/null")
+                if have.strip() == digest:
+                    print(f"[rule-set] {tag} уже скомпилирован из этого исходника")
+                    continue
+            pending.append((tag, remote, fmt))
+
         _, free_raw, _ = run_rc("df -k /etc | awk 'NR==2{print $4}'")
         free_kb = int(free_raw.strip() or 0)
-        need_kb = sum(est_kb(t, f) for t, p, f in rulesets)
+        need_kb = sum(est_kb(t, f) for t, p, f in pending)
         print(f"[rule-set] файлов {len(rulesets)}, нужно ~{need_kb} КБ, свободно на флеше {free_kb} КБ")
         if free_kb < need_kb + 150:
             ssh.close()
             sys.exit("Мало флеша: почисти старые бэкапы в /etc/sing-box (config.json.bak-*) и повтори.")
-        for tag, remote, fmt in rulesets:
+        for tag, remote, fmt in pending:
             # Файлы, которые ведёт роутер, деплой не затирает: learned-* — sb-learn (учит и
-            # забывает сам, 27.11); zapret-direct — /opt/etc/zapret.sh (переписывает файл при
-            # старте/остановке полосы; деплой затирал его заглушкой и ронял маршрут хостов
-            # YouTube). Заливаем только заглушку, если файла ещё нет.
+            # забывает сам, 27.11). Заливаем только заглушку, если файла ещё нет.
             owner = router_owned_owner(tag)
             if owner:
                 have, _ = run(f"[ -s {remote} ] && echo present")
@@ -307,10 +314,6 @@ def main():
             data = open(js, "rb").read()
             md5 = hashlib.md5(data).hexdigest()
             marker = remote.rsplit(".", 1)[0] + ".src.md5"
-            have, _ = run(f"cat {marker} 2>/dev/null; [ -s {remote} ] && echo present")
-            if md5 in have and "present" in have:
-                print(f"[rule-set] {tag} уже скомпилирован из этого исходника")
-                continue
             push(data, f"/tmp/{tag}.json", tag + " (исходник)")
             # ядро = то, которым реально работает (1.14 из /tmp), иначе прошивочный; вывод — вместе с stderr
             rc, out, _e = run_rc(f"SB=/tmp/sing-box; [ -x $SB ] || SB=sing-box; "

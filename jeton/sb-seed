@@ -1,6 +1,6 @@
 #!/bin/sh
 # /opt/etc/sb-seed — сидирование sb-learn из внешних баз доменов (08.12.2026).
-# Запускается из крона раз в час; добавляет домены из ru-blocked и zapret.hostlist
+# Запускается из крона раз в час; добавляет домены из ru-blocked
 # в очередь испытания learned-tunnel, не дожидаясь зависания клиентского трафика.
 # Не трогает: user-direct, домены нод, .ru/.su/.рф/.by/.kz, уже в learned/direct/neg.
 # Деплой: push-router-scripts.py sb-seed
@@ -22,7 +22,6 @@ if [ "${LEARN_TEST:-0}" = "1" ]; then
 	NEGD="$RUN/negd"
 	STATE_D="$BASE/learned-direct.state"
 	RS_SOURCES="${SEED_RS_SOURCES:-}"   # пробел-разделённый список rule-set файлов для тестов
-	HOSTLIST_SOURCES="${SEED_HOST_SOURCES:-}"
 else
 	BASE=/etc/sing-box
 	LOG=/opt/var/log/subhub/subhub.log
@@ -36,7 +35,6 @@ else
 	NEGD="$RUN/negd"
 	STATE_D=/etc/sing-box/learned-direct.state
 	RS_SOURCES="/etc/sing-box/rulesets/ru-blocked.json"
-	HOSTLIST_SOURCES="/opt/etc/zapret/zapret.hostlist"
 fi
 
 now() { date +%s; }
@@ -112,12 +110,6 @@ extract_ruleset() {   # $1=файл -> один домен на строку
 		$0 = substr($0, RSTART + RLENGTH) } }' "$1" 2>/dev/null
 }
 
-# извлечь домены из hostlist (один домен на строку, # — комментарий)
-extract_hostlist() {  # $1=файл -> один домен на строку
-	[ -r "$1" ] || return 0
-	awk '!/^#/ && NF { d=tolower($1); sub(/^\./, "", d); if (d ~ /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$/) print d }' "$1" 2>/dev/null
-}
-
 # --- основной цикл ---
 main() {
 	local t added=0 d
@@ -130,9 +122,6 @@ main() {
 
 	for f in $RS_SOURCES; do
 		extract_ruleset "$f" >> "$candidates"
-	done
-	for f in $HOSTLIST_SOURCES; do
-		extract_hostlist "$f" >> "$candidates"
 	done
 
 	# нормализовать до eTLD+1 и дедуплицировать

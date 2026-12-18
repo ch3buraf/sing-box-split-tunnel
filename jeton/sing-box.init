@@ -50,12 +50,16 @@ start_service() {
 	# oom_score_adj до следующего 5-минутного тика ватчдога — и OOM-killer убил его, а не пробный
 	# инстанс (в dmesg: oom_score_adj=0). Этот procd не умеет oom_score_adj, поэтому exec-обёртка:
 	# sh ставит -1000 себе и делает exec ядра — значение наследуется. Имя процесса остаётся sing-box.
-	procd_set_param command /bin/sh -c 'echo -1000 > /proc/self/oom_score_adj 2>/dev/null; exec "$0" "$@"' "$PROG" run -c "$RUNCONF" -D "$workdir"
 	# 26.11: память Go-рантайма. На шторме таймаутов sing-box раздувался с 49 до ~95 МБ (241 МБ RAM,
 	# zram заполнялся в ноль). GOGC=50 — куча растёт до 1.5x живых данных вместо 2x; GOMEMLIMIT —
 	# мягкий потолок: выше него GC работает чаще, вместо раздувания и своп-трэшинга.
-	procd_set_param env GOMEMLIMIT 48MiB
-	procd_set_param env GOGC 50
+	# ВАЖНО (11.12): лимиты доставляются export'ом ВНУТРИ exec-обёртки, а НЕ через `procd_set_param env`.
+	# В этой прошивке `procd_set_param env GOMEMLIMIT 48MiB` (два аргумента) НЕ доставляет значения:
+	# в /lib/functions/procd.sh _procd_add_table_data берёт val="${1#*=}", а без '=' это сам аргумент ->
+	# значение пустое. Факт на живом роутере: в /proc/<pid>/environ было только "GOGC=" (пусто),
+	# GOMEMLIMIT отсутствовал вовсе -> лимиты Go не действовали (RssAnon sing-box 36 МБ без потолка).
+	# Проверено на роутере: export внутри sh -c -> переменные присутствуют в /proc/<pid>/environ.
+	procd_set_param command /bin/sh -c 'echo -1000 > /proc/self/oom_score_adj 2>/dev/null; export GOMEMLIMIT=48MiB GOGC=50; exec "$0" "$@"' "$PROG" run -c "$RUNCONF" -D "$workdir"
 
 	# Use root user if you want to use the TUN mode.
 	# procd_set_param user "$user"

@@ -158,8 +158,19 @@ main_pid() {  # боевой sing-box (run -c /etc/sing-box/...), а НЕ про
   pidof sing-box 2>/dev/null | awk '{print $1}'
 }
 
+# 17.12 (правило 46): busybox logread отдаёт EOF один раз и на потоке записей может
+# зависнуть навсегда — без timeout каждый тик крона оставлял висеть subhub-pool|logread|awk
+# (к утру 32 процесса, sys CPU 82%, load 1.9, пробы и рейтинг врали). Чтение буфера ограничено.
+LOG_TIMEOUT="${LOG_TIMEOUT:-10}"
+logread_buf() {
+  if [ -n "$LOG_TIMEOUT" ] && command -v timeout >/dev/null 2>&1; then
+    timeout "$LOG_TIMEOUT" logread 2>/dev/null
+  else
+    logread 2>/dev/null
+  fi
+}
 recent_log() {  # $1=секунд назад — строки logread не старше (по штампу syslog «Mon DD HH:MM:SS»)
-  logread 2>/dev/null | awk -v wt="$(date '+%d %H %M %S')" -v win="$1" '
+  logread_buf | awk -v wt="$(date '+%d %H %M %S')" -v win="$1" '
     BEGIN { split(wt, n, " "); now = (n[1] + 0) * 86400 + n[2] * 3600 + n[3] * 60 + n[4]
             MON = "JanFebMarAprMayJunJulAugSepOctNovDec" }
     { m = index(MON, $2); if (m == 0 || m % 3 != 1) next
@@ -487,7 +498,12 @@ api_ranked() {  # $1 = исключаемый тег -> пригодные (svc_
     case "$maxd" in ''|*[!0-9]*) maxd=99999 ;; esac
     minok=4; [ "$t" = free-auto ] && minok=3
     [ "$ok" -ge "$minok" ] || continue
-    sp=$(speed_known "$t"); [ -n "$sp" ] || sp=0
+    sp=$(speed_known "$t")
+    if [ -z "$sp" ]; then
+      # свежего замера скорости нет: не 0 (иначе любой известный медленный всегда выше
+      # неизвестного), а нейтральный SLOW_MBPS; внутри равных решает меньший пинг.
+      sp="$SLOW_MBPS"
+    fi
     printf '%s %s %s\n' "$sp" "$maxd" "$t"
   done | sort -k1,1nr -k2,2n | awk '{print $3}'
 }
@@ -733,7 +749,9 @@ api_tick() {
     fi
     if [ "$do_rescore" -eq 1 ]; then
       log "API-SCOUT-START: $cur — запускаю rescore ($rescore_reason)"
-      api_rescore "$cur"
+      # текущую тоже пересчитываем: иначе её api-score навсегда оставался старым
+      # (в UI «замер 510 мин»), а свежий пинг/4/4 нужен и для сравнения, и для отчёта.
+      api_rescore ""
       csp=$(measure_speed "$cur")
     fi
     # csp из speed_known (выше) достаточно для сравнения с SLOW_MBPS; measure_speed

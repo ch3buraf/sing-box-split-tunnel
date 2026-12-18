@@ -13,27 +13,51 @@ MemAvailable >= 55 МБ, живёт не дольше ~40 с, снимается
   python dry-run-config.py [путь-конфига]   # по умолчанию out/FINAL/ax3000-config.json — ровно то, что пойдёт в деплой
   python dry-run-config.py --legacy         # прошивочное /usr/bin/sing-box (1.12.17, вариант «после ребута»)
 
-Код возврата: 0 — кандидат живёт и слушает; 1 — упал или нет слушателей; 2 — мало памяти; 3 — check не прошёл.
+Запасной путь, когда памяти роутера не хватает (10.12: MemAvailable 35 МБ < 55 МБ — гейт был невыполним,
+и деплой ушёл бы без проверки): кандидат проверяется НА ПК тем же ядром 1.14.4 (out/sing-box-1.14.4-windows).
+Роутер в этом пути НЕ трогается: ни одной записи по SSH, ни одного файла в /etc, /opt, /tmp.
+Порог MIN_MEM_KB для роутерного пути НЕ снижен (правила 11 и 35: при нехватке памяти пробный инстанс
+на роутере запускать нельзя) — он только переключает на PC-проверку.
+
+Код возврата: 0 — кандидат валиден (роутерный пробный инстанс ИЛИ PC-проверка); 1 — кандидат упал,
+нет слушателей или PC-проверка ничего не проверила; 3 — check не прошёл / PC-проверка невозможна.
 Перед деплоем нового формата должны быть зелёными ОБА вызова (обычный и --legacy).
 """
 import base64
 import json
 import os
+import re
+import shutil
+import socket
+import subprocess
 import sys
 import time
 
 import paramiko
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pc_candidate as pcc  # noqa: E402  (общие чистые функции подготовки кандидата)
+
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 HERE = os.path.dirname(os.path.abspath(__file__))
 FINAL = os.path.join(HERE, "out", "FINAL", "ax3000-config.json")
-HOST = os.environ.get("ROUTER_HOST", "192.168.1.1")
-USER = "root"
-PASS = os.environ.get("ROUTER_PASS", "")
+HOST = os.environ.get("ROUTER_HOST", "192.168.1.1")
+USER = "root"
+PASS = os.environ.get("ROUTER_PASS", "")
 R = "/tmp/sbtest"
 MIN_MEM_KB = 55000
 SHIFT = {"redir-in": 17878, "dns-in": 15335, "mx-in": 19091, "forced-in": 17879}
 API_PORT, PROBE = "127.0.0.1:19090", "http://127.0.0.1:19091"
+
+# --- PC-сторонняя проверка кандидата (запасной путь: памяти роутера не хватает) ---
+PC_CORE = os.path.join(HERE, "out", "sing-box-1.14.4-windows", "sing-box.exe")
+PC_WORK = os.path.join(HERE, ".work", "dryrun-local")
+PC_RULESETS = os.path.join(PC_WORK, "rulesets")
+PC_PORTS = {"mixed": 19091, "api": 19090, "dns": 15335}   # dns не используется: direct-вход убирается
+PC_RUN_SECS = 8          # столько живёт пробный инстанс на ПК
+PC_CTRL_SECS = 5         # столько живёт негативный контроль
+PC_LINUX_ONLY = ("tun", "redirect", "direct")   # этих входов на Windows нет
+PC_ERR_RE = re.compile(r"^\S+\s+\S+\s+(ERROR|FATAL|PANIC)\b", re.M)
 
 
 def build_candidate(text, legacy):
@@ -56,6 +80,163 @@ def build_candidate(text, legacy):
     return cfg, split_on
 
 
+def pc_free_port(preferred, taken):
+    """Свободный локальный порт: сначала желаемый, потом соседние (общий модуль, 12.12)."""
+    return pcc.free_port(preferred, taken)
+
+
+def pc_mirror(cfg, src_dir=None, mirror=None, core=None):
+    """Зеркало rule-set'ов во временный каталог: source -> .json как есть,
+    binary -> готовый .srs, а если его нет — скомпилированный из .json тем же ядром 1.14.4.
+    Пути в cfg переписываются на файлы зеркала. Возвращает (заметки, проблемы)."""
+    src_dir = src_dir or os.path.join(HERE, "out", "FINAL", "rulesets")
+    mirror = mirror or PC_RULESETS
+    core = core or PC_CORE
+    os.makedirs(mirror, exist_ok=True)
+    for f in os.listdir(mirror):
+        os.remove(os.path.join(mirror, f))
+    notes, problems = [], []
+    for rs in cfg.get("route", {}).get("rule_set", []):
+        tag, fmt = rs["tag"], rs.get("format", "source")
+        js, srs = os.path.join(src_dir, tag + ".json"), os.path.join(src_dir, tag + ".srs")
+        if fmt == "source":
+            if not os.path.exists(js):
+                problems.append(f"{tag}: нет исходника {os.path.relpath(js, HERE)}")
+                continue
+            dst = os.path.join(mirror, tag + ".json")
+            shutil.copyfile(js, dst)
+        else:
+            dst = os.path.join(mirror, tag + ".srs")
+            if os.path.exists(srs):
+                shutil.copyfile(srs, dst)
+            elif os.path.exists(js):
+                r = subprocess.run([core, "rule-set", "compile", "--output", dst, js],
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace")
+                if r.returncode != 0:
+                    problems.append(f"{tag}: компиляция .srs не прошла ({(r.stderr or r.stdout).strip()[:160]})")
+                    continue
+                notes.append(f"{tag}: .srs скомпилирован локально")
+            else:
+                problems.append(f"{tag}: нет ни .srs, ни .json — сначала python build-rulesets.py")
+                continue
+        rs["path"] = dst.replace("\\", "/")
+    return notes, problems
+
+
+def pc_candidate(cfg, legacy, workdir=None):
+    """Боевой конфиг -> кандидат для ПК: Linux-only входы убраны (и правила, что на них ссылались),
+    порты mx-in/clash_api сдвинуты на свободные, ноды не опрашиваются (selector -> direct),
+    experimental убран для --legacy (как это делает init.d после ребута).
+
+    Общие правила подготовки — в модуле `pc_candidate.py` (12.12), общие с гейтом
+    `dry-run-pc.py`. Отличия этого гейта: DNS-вход типа `direct` ТОЖЕ убирается
+    (здесь резолв не проверяется — живой резолв проверяет `dry-run-pc.py`), а
+    selector'ы боевых outbound'ов глушатся в "direct" (иначе проба пойдёт в ноду).
+    """
+    c, notes = pcc.drop_linux_inbounds(cfg, PC_LINUX_ONLY)
+    c, n = pcc.shift_ports(c, PC_PORTS)
+    notes += n
+    c, n = pcc.urltest_to_selector(c)
+    notes += n
+    for o in c.get("outbounds", []):
+        if o.get("type") == "selector":
+            o["outbounds"] = ["direct"]
+            o["default"] = "direct"
+    if legacy:
+        c.pop("experimental", None)             # init.d делает то же после ребута: в 1.12 нет clash_api
+        notes.append("experimental убран (эмуляция прошивочного 1.12)")
+    else:
+        exp = c.get("experimental") or {}
+        if exp.get("cache_file"):
+            exp["cache_file"]["path"] = os.path.join(workdir or PC_WORK, "cache.db").replace("\\", "/")
+        c["experimental"] = exp
+    c["log"] = {"level": "info", "timestamp": True}
+    return c, notes
+
+
+def pc_run(cpath, secs):
+    """Запуск ядра на ПК: (жив ли процесс, вывод). Процесс снимается по окончании."""
+    p = subprocess.Popen([PC_CORE, "run", "-c", cpath], stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    time.sleep(secs)
+    alive = p.poll() is None
+    if alive:
+        p.terminate()
+    try:
+        out = p.communicate(timeout=15)[0] or ""
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out = p.communicate()[0] or ""
+    return alive, out
+
+
+def pc_gate(path, legacy):
+    """PC-сторонняя проверка кандидата: зеркало rule-set'ов -> check -> run -> негативный контроль.
+    Роутер не трогаем. rc: 0 — кандидат валиден, 1 — невалиден/проверка ничего не проверила, 3 — невозможно."""
+    if not os.path.exists(PC_CORE):
+        print(f"СТОП: нет локального ядра {os.path.relpath(PC_CORE, HERE)} — PC-проверка невозможна")
+        return 3
+    text = open(path, "rb").read().replace(b"\r\n", b"\n").decode("utf-8")
+    cfg = json.loads(text)
+    os.makedirs(PC_WORK, exist_ok=True)
+    notes, problems = pc_mirror(cfg)
+    for n in notes:
+        print("  ·", n)
+    if problems:
+        print("СТОП: зеркало rule-set'ов не собрано:")
+        for p in problems:
+            print("   -", p)
+        return 3
+    cand, cnotes = pc_candidate(cfg, legacy)
+    for n in cnotes:
+        print("  ·", n)
+    cpath = os.path.join(PC_WORK, "candidate.json")
+    with open(cpath, "w", encoding="utf-8") as f:
+        json.dump(cand, f, ensure_ascii=False, indent=1)
+    n_sets = len(cfg.get("route", {}).get("rule_set", []))
+    print(f"кандидат на ПК: {os.path.relpath(cpath, HERE)}; rule-set'ов в зеркале: {n_sets}; "
+          f"ядро 1.14.4 (windows); legacy={'да' if legacy else 'нет'}")
+
+    rc = subprocess.run([PC_CORE, "check", "-c", cpath], capture_output=True, text=True,
+                        encoding="utf-8", errors="replace")
+    print(f"check: rc={rc.returncode} {((rc.stdout or '') + (rc.stderr or '')).strip()[:300]}")
+    if rc.returncode != 0:
+        print("СТОП: check не прошёл (схема кандидата невалидна)")
+        return 3
+
+    alive, out = pc_run(cpath, PC_RUN_SECS)
+    bad = [l for l in out.splitlines() if PC_ERR_RE.match(l) or "panic" in l.lower()]
+    print(f"все {n_sets} rule-set на месте: жив после {PC_RUN_SECS} с: {alive}; строк ERROR/FATAL в выводе: {len(bad)}")
+    for l in bad[:8]:
+        print("   !", l[:200])
+    ok = alive and not bad
+    if not alive:
+        print("СТОП: ядро упало при старте — кандидата НЕ деплоить")
+
+    # негативный контроль: список реально читается (check их не читает, правило 27)
+    ads = os.path.join(PC_RULESETS, "ads.srs")
+    if not os.path.exists(ads):
+        print("СТОП: нет ads.srs в зеркале — негативный контроль невозможен")
+        return 3
+    bak = ads + ".bak"
+    shutil.move(ads, bak)
+    alive2, out2 = pc_run(cpath, PC_CTRL_SECS)
+    shutil.move(bak, ads)
+    # Windows пишет "The system cannot find the file specified.", Linux — "No such file"
+    not_found = bool(re.search(r"No such file|cannot find the file", out2))
+    ctrl_ok = (not alive2) and "parse rule-set[" in out2 and not_found
+    print(f"негативный контроль (убран ads.srs): ядро упало={not alive2}, "
+          f"FATAL parse rule-set={'parse rule-set[' in out2}, файл не найден={not_found} "
+          f"-> {'контроль пройден' if ctrl_ok else 'КОНТРОЛЬ НЕ ПРОЙДЕН'}")
+    if not ctrl_ok:
+        print("СТОП: без контроля проверка ничего не проверяет — результат не засчитан")
+        ok = False
+
+    print("ИТОГ dry-run (PC):", "ОК — кандидат валиден: схема прошла, списки загрузились, ядро живо"
+          if ok else "ПРОВАЛ — кандидата НЕ деплоить")
+    return 0 if ok else 1
+
+
 def main():
     args = [a for a in sys.argv[1:]]
     legacy = "--legacy" in args
@@ -70,20 +251,29 @@ def main():
 
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    ssh.connect(HOST, username=USER, password=PW, timeout=15, banner_timeout=30, auth_timeout=30)
 
     def run(cmd, t=40):
         _, o, e = ssh.exec_command(cmd, timeout=t)
         return (o.read() + e.read()).decode("utf-8", "replace").strip()
 
+    try:
+        ssh.connect(HOST, username=USER, password=PW, timeout=15, banner_timeout=30, auth_timeout=30)
+    except Exception as e:  # noqa: BLE001
+        print(f"роутер недоступен ({type(e).__name__}: {e}) — проверяем кандидата НА ПК")
+        return pc_gate(path, legacy)
+
     rc = 1
+    router_touched = False
     try:
         mem = run("awk '/MemAvailable/{print $2}' /proc/meminfo")
         print(f"кандидат: {os.path.relpath(path, HERE)} ({len(cand)} B), split={'on' if split_on else 'off'}, "
               f"ядро={'1.12 (legacy)' if legacy else '1.14.4'}; MemAvailable={mem} кБ")
         if int(mem or 0) < MIN_MEM_KB:
-            print(f"СТОП: мало памяти для пробного инстанса (нужно >= {MIN_MEM_KB // 1000} МБ)")
-            return 2
+            print(f"на роутере мало памяти для пробного инстанса (нужно >= {MIN_MEM_KB // 1000} МБ) — "
+                  f"пробный инстанс на роутере НЕ запускаем (правила 11 и 35: ниже порога нельзя)")
+            print("роутер не трогаем: до этого только чтение /proc/meminfo, ни одной записи")
+            return pc_gate(path, legacy)
+        router_touched = True
         run(f"rm -rf {R}; mkdir -p {R}")
         b64 = base64.b64encode(cand.encode()).decode()
         for i in range(0, len(b64), 5460):                 # SSH Jeton хрупкий: чанками ~5,4 КБ
@@ -172,9 +362,10 @@ def main():
         rc = 0 if ok else 1
     finally:
         try:
-            run(f"kill $(cat {R}/pid) 2>/dev/null; sleep 1; kill -9 $(cat {R}/pid) 2>/dev/null; rm -rf {R}")
-            print("пробный снят:", run(f"ls -d {R} 2>&1 | head -1"),
-                  "| процессов sing-box живо:", run("pidof sing-box | wc -l"), "(должен остаться 1 — боевой)")
+            if router_touched:
+                run(f"kill $(cat {R}/pid) 2>/dev/null; sleep 1; kill -9 $(cat {R}/pid) 2>/dev/null; rm -rf {R}")
+                print("пробный снят:", run(f"ls -d {R} 2>&1 | head -1"),
+                      "| процессов sing-box живо:", run("pidof sing-box | wc -l"), "(должен остаться 1 — боевой)")
         finally:
             ssh.close()
     return rc

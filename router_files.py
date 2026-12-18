@@ -42,9 +42,6 @@ PAIRS = {
     "ratdet": ("/opt/etc/ratdet", "755"),
     "ratdet.awk": ("/opt/etc/ratdet.awk", "755"),
     "ratdet.nft": ("/opt/etc/ratdet.nft", "755"),
-    "zapret.sh": ("/opt/etc/zapret.sh", "755"),
-    "zapret.nft": ("/opt/etc/zapret.nft", "755"),
-    "zapret.hostlist": ("/opt/etc/zapret.hostlist", "755"),
     "rc.local": ("/etc/rc.local", "755"),
     "crontab": ("/etc/crontabs/root", "600"),
 }

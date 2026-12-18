@@ -42,12 +42,8 @@ grep -q '/etc/sing-box/restore114.sh' /etc/crontabs/root 2>/dev/null || { echo '
 grep -q '/opt/etc/sb-learn' /etc/crontabs/root 2>/dev/null || { echo '* * * * * /opt/etc/sb-learn tick >/dev/null 2>&1' >> /etc/crontabs/root; _cf=1; }
 [ "$_cf" = 1 ] && { chmod 600 /etc/crontabs/root; /etc/init.d/cron restart; }
 
-# 09.12: автозапуск полосы после загрузки сети; гварды и повторный start — в zapret.sh.
-# Ошибка запуска не мешает rc.local; крон и сам rc.local не переписываем.
-( sleep 120 && sh /opt/etc/zapret.sh start ) >/dev/null 2>&1 &
-
 # 09.12: резолвер роутера - сперва dnsmasq (-> sing-box dns-in, чистые ответы), иначе
-# резолверы провайдера: для хостов полосы они иногда отдают отравленный IP
+# резолверы провайдера: для заблокированных хостов они иногда отдают отравленный IP
 # (87.245.222.23x) - соединение висело в SYN_SENT, ~25% запросов YouTube падало.
 # Апстрим провайдера оставляем вторым: если dnsmasq/sing-box лежат, DNS продолжит работать.
 if [ -s /etc/resolv.conf ] && ! grep -q '^nameserver 127.0.0.1' /etc/resolv.conf 2>/dev/null; then

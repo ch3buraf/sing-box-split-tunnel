@@ -33,9 +33,12 @@ import sys
 import time
 
 import paramiko
-HOST = os.environ.get("ROUTER_HOST", "192.168.1.1")
-USER = "root"
-PASS = os.environ.get("ROUTER_PASS", "")
+
+HOST = os.environ.get("ROUTER_HOST", "192.168.1.1")
+
+USER = "root"
+
+PASS = os.environ.get("ROUTER_PASS", "")
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # корень репо (файл в подпапке)
 FINAL = os.path.join(HERE, "out", "FINAL", "ax3000-config.json")
 REG = os.path.join(HERE, "out", "nodes-registry.json")

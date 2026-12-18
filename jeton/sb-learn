@@ -115,6 +115,20 @@ BAN_NEG_TTL="${BAN_NEG_TTL:-21600}"        # карантин после про�
 BAN_WINDOW="${BAN_WINDOW:-1800}"           # тик раз в 10 мин: несколько голосов могут прийти в разных тиках
 BAN_MEM_MIN="${BAN_MEM_MIN:-35000}"        # свободная память роутера, кБ (правила 11 и 35)
 BAN_TUNNEL_PROXY="${BAN_TUNNEL_PROXY:-http://127.0.0.1:9091}"  # вход для пробы «через тоннель»
+# --- детектор трафик-профиля (10.12.2026): домен с 3+ сут стабильных байт резко замолчал ---
+# Сигнал — опережающий: новый блок РКН виден по падению трафика ДО первого зависания клиента.
+# Профиль: tp-today (RAM) -> profile.db (флеш, 1 выгрузка в сутки при смене дня), далее медиана
+# предыдущих TRAF_STABLE_DAYS суток против нормированной на час ставки сегодня; при падении —
+# активная A/B-проба (существующий probe) и испытание через СУЩЕСТВУЮЩУЮ машину probation.
+TRAF_ENABLE="${TRAF_ENABLE:-0}"          # 0 = выключен (включать после накопления профиля, как BAN_ENABLE)
+TRAF_DAYS="${TRAF_DAYS:-7}"              # суток хранения в profile.db
+TRAF_TOP="${TRAF_TOP:-200}"              # доменов в профиле (топ по суммарным байтам за окно)
+TRAF_STABLE_MIN="${TRAF_STABLE_MIN:-51200}"   # 50 КБ/сут — ниже день не считается «активным»
+TRAF_STABLE_DAYS="${TRAF_STABLE_DAYS:-3}"     # последовательных стабильных суток для eligibility
+TRAF_DROP_PCT="${TRAF_DROP_PCT:-10}"     # сегодня < 10% нормированной ставки -> аномалия
+TRAF_MIN_HOUR="${TRAF_MIN_HOUR:-4}"      # раньше 4 ч суток не проверять (нормировка на час)
+TRAF_COOLDOWN="${TRAF_COOLDOWN:-86400}"  # кулдаун повторного срабатывания на домен, с (24 ч)
+TRAF_MAX_PROBES="${TRAF_MAX_PROBES:-2}"  # активных A/B проб за тик (правило 11: батч)
 TAG="[LEARN]"
 # --- UDP (голос/стримы Discord, звонки, игры). При auto_route+strict_route ВЕСЬ UDP из LAN идёт в tun10,
 # дальше sing-box решает по правилам; незнакомый адрес -> final direct. Поэтому UDP виден в том же
@@ -146,6 +160,7 @@ if [ "${LEARN_TEST:-0}" = "1" ]; then
 	RS="$BASE/learned-tunnel.json"; NODE_CONF="$BASE/config.json"; USER_DIRECT="$BASE/user-direct.json"
 	RUN="$BASE/run"; LOCK_DIR="$BASE/sb-learn.lock"; USTATE="$BASE/learned-udp.state"; RS_IP="$BASE/learned-tunnel-ip.json"
 	STATE_D="$BASE/learned-direct.state"; RS_D="$BASE/learned-direct.json"; USER_TUNNEL="$BASE/user-tunnel.json"
+	TP="$BASE/traffic-profile.db"; TP_TODAY="$RUN/tp-today"; TP_HOST="$RUN/tp-host"; TP_FIRED="$RUN/tp-fired"
 else
 	BASE=/etc/sing-box
 	LOG=/opt/var/log/subhub/subhub.log
@@ -160,6 +175,11 @@ else
 	STATE_D=/etc/sing-box/learned-direct.state
 	RS_D=/etc/sing-box/rulesets/learned-direct.json
 	USER_TUNNEL=/etc/sing-box/rulesets/user-tunnel.json
+	# профиль трафика (10.12): флеш под /opt/etc — деплой /etc/sing-box не затирает (design, риск 6)
+	TP=/opt/etc/sing-box-traffic/profile.db
+	TP_TODAY=/tmp/sb-learn/tp-today
+	TP_HOST=/tmp/sb-learn/tp-host
+	TP_FIRED=/tmp/sb-learn/tp-fired
 fi
 SEEN="$RUN/seen"          # id соединения -> первое появление и прошлый download
 CAND="$RUN/cand"          # строки: ts|домен|хост|id
@@ -362,12 +382,12 @@ poll_once() {
 	local t lp
 	mkdir -p "$RUN"; touch "$SEEN" "$CAND"
 	snapshot || return 1
-	t=$(now); : > "$RUN/uflows"
+	t=$(now); : > "$RUN/uflows"; : > "$RUN/tpbytes"
 	lp=$(lan_prefix)
 	[ -n "$lp" ] || { echo lan-unknown > "$RUN/observe-error"; return 1; }
 	split_records < "$RUN/snapshot.json" \
 	| awk -v t="$t" -v seenf="$SEEN" -v da="$DIAL_AGE" -v ha="$HS_AGE" -v hb="$HS_BYTES" \
-		-v fa="$FREEZE_AGE" -v flo="$FREEZE_LO" -v fhi="$FREEZE_HI" -v uf="$RUN/uflows" -v okb="$OK_BYTES" -v statef="$STATE" -v statedf="$STATE_D" -v dokf="$DOK" -v tokf="$TOK" -v bsm="$BAN_OBS_MAX" -v lp="$lp" -v ban="$BAN_ENABLE" '
+		-v fa="$FREEZE_AGE" -v flo="$FREEZE_LO" -v fhi="$FREEZE_HI" -v uf="$RUN/uflows" -v okb="$OK_BYTES" -v statef="$STATE" -v statedf="$STATE_D" -v dokf="$DOK" -v tokf="$TOK" -v bsm="$BAN_OBS_MAX" -v lp="$lp" -v ban="$BAN_ENABLE" -v tf="$RUN/tpbytes" '
 		function bd(h,   n, p, sl) {   # домен второго уровня (как base_domain)
 			h = tolower(h); n = split(h, p, "."); if (n <= 2) return h
 			sl = p[n - 1]
@@ -423,6 +443,8 @@ poll_once() {
 			else if (up > 0 && dl < hb && age >= ha) cls = "HS"
 			else if (up > 0 && dl >= flo && dl <= fhi && age >= fa && (id in prevdl) && dl == prevdl[id]) cls = "FREEZE"
 			ok = ((dl >= okb && !(id in prevdl) && age<=120) || ((id in prevdl) && dl > prevdl[id] && dl >= hb)) ? 1 : 0
+			# трафик-профиль (10.12): дельта скачивания по соединению -> bd(домен)|дельта|хост
+			if ((id in prevdl) && dl > prevdl[id]) print bd(host) "|" (dl - prevdl[id]) "|" host > tf
 			# S — висит, O — пошло. Голос-кандидат: висит НАПРЯМУЮ. Здоровье/зависание домена в работе — любой путь.
 			if (path == "dir" && ok) print t "|" host "|" id "|" ctx >> dokf
 			if (path == "tun" && ok) print t "|" host "|" id "|" ctx >> tokf
@@ -437,6 +459,7 @@ poll_once() {
 			if (ban==1 && path == "tun" && up > 0 && dl > 0 && dl <= bsm && oflag == "own") print "R|" t "|" d "|" host "|" id "|" dl
 		}' > "$RUN/stalls"
 	[ -f "$SEEN.n" ] && mv "$SEEN.n" "$SEEN" || : > "$SEEN"
+	tp_record   # сложить дельты из tpbytes в tp-today и tp-host
 	touch "$HF" "$CANDR"
 	while IFS='|' read -r kind ts d host id cls dip path sip rr tuple chain born; do
 		[ -n "$d" ] || continue
@@ -787,7 +810,178 @@ ban_detect() {
 	done
 	return 0
 }
-evaluate() { GOVDEG=""; prune_common; awk -F'|' -v t="$(now)" '$2 > t' "$USCAN" > "$USCAN.n" 2>/dev/null && mv "$USCAN.n" "$USCAN"; tcp_scan; decide tun; decide dir; masks; }
+
+# --- трафик-профиль: помощники (10.12.2026) ---
+
+# Слить $RUN/tpbytes (dom|delta|host) в tp-today (dom|bytes) и tp-host (dom|host)
+tp_record() {
+	[ -s "$RUN/tpbytes" ] || return 0
+	touch "$TP_TODAY" "$TP_HOST"
+	awk -F'|' -v tf="$TP_TODAY" -v hf="$TP_HOST" '
+		BEGIN {
+			while ((getline l < tf) > 0) { n=split(l,a,"|"); if(n>=2) b[a[1]]=a[2]+0 } close(tf)
+			while ((getline l < hf) > 0) { n=split(l,a,"|"); if(n>=2) ho[a[1]]=a[2] } close(hf)
+		}
+		NF >= 2 { b[$1] += $2+0 }
+		NF >= 3 { ho[$1] = $3 }
+		END {
+			for (d in b)  print d "|" b[d]  > (tf ".n")
+			for (d in ho) print d "|" ho[d] > (hf ".n")
+		}' "$RUN/tpbytes"
+	[ -f "$TP_TODAY.n" ] && mv "$TP_TODAY.n" "$TP_TODAY"
+	[ -f "$TP_HOST.n"  ] && mv "$TP_HOST.n"  "$TP_HOST"
+	: > "$RUN/tpbytes"
+}
+
+# При смене календарного дня: выгрузить tp-today в profile.db и ротировать
+tp_hourly() {
+	local today prev
+	today=$(date -d "@$(now)" '+%Y%m%d' 2>/dev/null || date '+%Y%m%d')
+	prev=$(cat "$RUN/tp-day" 2>/dev/null)
+	[ -z "$prev" ] && { echo "$today" > "$RUN/tp-day"; return 0; }  # первый запуск
+	[ "$today" = "$prev" ] && return 0                                # день не сменился
+	# --- день сменился: выгрузить в profile.db ---
+	if [ -s "$TP_TODAY" ]; then
+		mkdir -p "$(dirname "$TP")"
+		awk -F'|' -v day="$prev" -v days="$TRAF_DAYS" -v top="$TRAF_TOP" -v db="$TP" '
+			BEGIN {
+				while ((getline l < db) > 0) {
+					n = split(l, a, "|")
+					if (n == 3) { hist[a[1] SUBSEP a[2]] = a[3]+0; doms[a[1]] = 1
+					              dom_days[a[1]] = dom_days[a[1]] (dom_days[a[1]] ? " " : "") a[2] }
+				} close(db)
+			}
+			NF == 2 {
+				hist[$1 SUBSEP day] = $2+0; doms[$1] = 1
+				if (index(dom_days[$1], day) == 0)
+					dom_days[$1] = dom_days[$1] (dom_days[$1] ? " " : "") day
+			}
+			END {
+				for (dom in doms) tot[dom] = 0
+				for (k in hist) { n=split(k,a,SUBSEP); if(n==2) tot[a[1]] += hist[k] }
+				nd = 0
+				for (dom in doms) darr[nd++] = dom
+				for (i=0;i<nd;i++) for(j=i+1;j<nd;j++)
+					if (tot[darr[i]] < tot[darr[j]]) { tmp=darr[i]; darr[i]=darr[j]; darr[j]=tmp }
+				for (i=0; i<nd && i<top; i++) {
+					dom = darr[i]
+					nd2 = split(dom_days[dom], da2, " ")
+					for (p=0;p<nd2;p++) for(q=p+1;q<nd2;q++)
+						if (da2[p+1] < da2[q+1]) { tmp=da2[p+1]; da2[p+1]=da2[q+1]; da2[q+1]=tmp }
+					for (p=1; p<=nd2 && p<=days; p++)
+						print dom "|" da2[p] "|" hist[dom SUBSEP da2[p]]
+				}
+			}' "$TP_TODAY" > "$TP.new" && mv "$TP.new" "$TP"
+	fi
+	: > "$TP_TODAY"; : > "$TP_HOST"; : > "$TP_FIRED"
+	echo "$today" > "$RUN/tp-day"
+}
+
+# Детектор аномалии трафика: домен умолк -> A/B-проба -> испытание через существующую машину probation
+tp_detect() {
+	local t today hr d med today_b hrs host fired_until cnt probe pd pt cands_file mem
+	[ "$TRAF_ENABLE" = "1" ] || return 0
+	t=$(now)
+	today=$(date -d "@$t" '+%Y%m%d' 2>/dev/null || date '+%Y%m%d')
+	hr=$(date -d "@$t" '+%H'       2>/dev/null || date '+%H')
+	hr=$(( ${hr#0} + 0 ))   # убрать ведущий ноль (08 -> 8)
+	[ "$hr" -ge "$TRAF_MIN_HOUR" ] || return 0
+	# не чаще раза в час
+	local chk="$RUN/tp-last-check"
+	if [ -f "$chk" ]; then
+		[ $(( t - $(cat "$chk") )) -lt 3600 ] && return 0
+	fi
+	echo "$t" > "$chk"
+	# tp-today.day должен совпадать с today (после ребута счётчик пустой)
+	[ "$(cat "$RUN/tp-day" 2>/dev/null)" = "$today" ] || return 0
+	[ -s "$TP_TODAY" ] && [ -s "$TP" ] || return 0
+	# общие guards
+	gov_degraded && { once tpgov "трафик-профиль: пауза — governor недавно переключал ноду"; return 0; }
+	# собрать кандидатов (dom|med|today_b|hr)
+	cands_file="$RUN/tp-cands"
+	awk -F'|' -v db="$TP" -v tf="$TP_TODAY" -v sm="$TRAF_STABLE_MIN" \
+		-v sd="$TRAF_STABLE_DAYS" -v dp="$TRAF_DROP_PCT" -v hr="$hr" -v today="$today" '
+		BEGIN {
+			while ((getline l < tf) > 0) { n=split(l,a,"|"); if(n>=2) now_b[a[1]]=a[2]+0 } close(tf)
+			while ((getline l < db) > 0) {
+				n=split(l,a,"|")
+				if (n==3 && a[2]!=today) {
+					hist[a[1] SUBSEP a[2]] = a[3]+0; doms[a[1]] = 1
+					dom_days[a[1]] = dom_days[a[1]] (dom_days[a[1]] ? " " : "") a[2]
+				}
+			} close(db)
+		}
+		END {
+			for (dom in doms) {
+				nd = split(dom_days[dom], da, " ")
+				# sort desc
+				for (i=1;i<=nd;i++) for(j=i+1;j<=nd;j++)
+					if (da[i] < da[j]) { tmp=da[i]; da[i]=da[j]; da[j]=tmp }
+				# consecutive stable days
+				stable=0
+				for (i=1;i<=nd;i++) { if (hist[dom SUBSEP da[i]] >= sm) stable++; else break }
+				if (stable < sd) continue
+				# медиана по первым sd стабильным суткам
+				if (sd == 1) med = hist[dom SUBSEP da[1]]
+				else if (sd % 2 == 1) med = hist[dom SUBSEP da[int(sd/2)+1]]
+				else med = int((hist[dom SUBSEP da[sd/2]] + hist[dom SUBSEP da[sd/2+1]]) / 2)
+				today_b = (dom in now_b) ? now_b[dom] : 0
+				# нормировка: today_b * 2400 < hr * med * dp  <=>  ставка сегодня < dp% медианы
+				# (медиана — суточная; ставка = today_b/hr против med/24, 2400 = 24*100)
+				if (today_b * 2400 < hr * med * dp)
+					printf "%s|%d|%d|%d\n", dom, med, today_b, hr
+			}
+		}' /dev/null | sort -t'|' -k2,2rn > "$cands_file"
+	[ -s "$cands_file" ] || { rm -f "$cands_file"; return 0; }
+	touch "$TP_FIRED"
+	probe=0
+	while IFS='|' read -r d med today_b hrs; do
+		[ "$probe" -ge "$TRAF_MAX_PROBES" ] && break
+		# кулдаун
+		fired_until=$(awk -F'|' -v d="$d" '$1==d { print $2; exit }' "$TP_FIRED")
+		[ -n "$fired_until" ] && [ "$t" -lt "$fired_until" ] && continue
+		# исключения (.ru и т.д.) и уже в работе
+		excluded "$d" && continue
+		has "$STATE"   "$d" && continue
+		has "$STATE_D" "$d" && continue
+		# не под активной маской зоны (двойного решения той же зоны не делаем)
+		awk -F'|' -v d="$d" '$3=="mask" { z=substr($1,2); if (d ~ ("\\." z "$")) found=1 } END { exit !found }' "$STATE"   2>/dev/null && continue
+		awk -F'|' -v d="$d" '$3=="mask" { z=substr($1,2); if (d ~ ("\\." z "$")) found=1 } END { exit !found }' "$STATE_D" 2>/dev/null && continue
+		guards_cached || break
+		mem=$(mem_free_kb)
+		[ -n "$mem" ] && [ "$mem" -lt "$BAN_MEM_MIN" ] && { once tpmem "трафик-профиль: мало памяти ($mem кБ) — пробу пропускаем"; break; }
+		host=$(awk -F'|' -v d="$d" '$1==d { print $2; exit }' "$TP_HOST")
+		[ -n "$host" ] || continue
+		# зафиксировать кулдаун до пробы
+		drop "$TP_FIRED" "$d"; echo "$d|$(( t + TRAF_COOLDOWN ))" >> "$TP_FIRED"
+		probe=$(( probe + 1 ))
+		if [ "${PROBE_STUB:-0}" = "1" ]; then
+			pd="${TP_STUB_DIRECT:-bad}"; pt="${TP_STUB_TUNNEL:-good}"
+		else
+			pd=$(probe "$host" direct); pt=$(probe "$host" tunnel)
+		fi
+		if [ "$pd" = "bad" ] && [ "$pt" = "good" ]; then
+			if [ "$(mode)" != "apply" ]; then
+				log "PLAN трафик-аномалия — увёл бы $d в тоннель (медиана ${med} Б/сут, сегодня ${today_b} Б к ${hrs} ч; проба: прямая $pd / тоннель $pt)"
+				continue
+			fi
+			cnt=0; [ -s "$STATE" ] && cnt=$(grep -c . "$STATE")
+			[ "$cnt" -ge "$MAX_LEARNED" ] && { once tpcap "трафик-профиль: лимит $MAX_LEARNED — $d не уведён"; break; }
+			put "$STATE" "$d" "$d|$t|probation|$(( t + T_PROB ))|0|$host|exact||"
+			write_ruleset
+			log "$d -> тоннель на испытание: трафик-аномалия (медиана ${med} Б/сут, сегодня ${today_b} Б к ${hrs} ч; проба: прямая $pd / тоннель $pt)"
+		elif [ "$pd" = "good" ] || [ "$pd" = "small" ]; then
+			drop "$TP_FIRED" "$d"; echo "$d|$(( t + TRAF_COOLDOWN * 3 ))" >> "$TP_FIRED"
+			log "$d: трафик-аномалия, но напрямую жив — сайт просто тихий; кулдаун 3×24 ч"
+		else
+			log "$d: трафик-аномалия, прямая и тоннель оба $pd/$pt — сайт лежит сам; не трогаем"
+		fi
+	done < "$cands_file"
+	rm -f "$cands_file"
+	return 0
+}
+
+evaluate() { GOVDEG=""; prune_common; awk -F'|' -v t="$(now)" '$2 > t' "$USCAN" > "$USCAN.n" 2>/dev/null && mv "$USCAN.n" "$USCAN"; tcp_scan; decide tun; decide dir; masks; tp_hourly; tp_detect; }
 
 # =============================== UDP ===============================
 # точное совпадение первого поля (сети и адреса с точками — не регулярка)
@@ -978,6 +1172,11 @@ case "${1:-}" in
 		udp_evaluate
 		now > "$RUN/last-tick"
 		exit 0 ;;
+	tp-detect)  # ручная проверка трафик-профиля: tp_hourly + tp_detect, ничего не ломает
+		tp_hourly
+		tp_detect
+		echo "профиль: $TP ($(grep -c . "$TP" 2>/dev/null || echo 0) строк); сегодня: $(grep -c . "$TP_TODAY" 2>/dev/null || echo 0) доменов"
+		exit 0 ;;
 	status)
 		echo "режим: $(mode); последний тик: $(( $(now) - $(cat "$RUN/last-tick" 2>/dev/null || echo 0) )) с назад"
 		echo "TCP домены (домен | с какого момента | probation/learned/trial | до когда | ступень | хост):"
@@ -992,7 +1191,14 @@ case "${1:-}" in
 		echo "UDP сети (сеть | когда | статус | испытание до | последний живой):"
 		cat "$USTATE" 2>/dev/null || echo "  —"
 		echo "UDP кандидаты:"; cut -d'|' -f2 "$UCAND" 2>/dev/null | sort | uniq -c || true
-		echo "игнор (сканеры):"; cut -d'|' -f1 "$USCAN" 2>/dev/null || true ;;
+		echo "игнор (сканеры):"; cut -d'|' -f1 "$USCAN" 2>/dev/null || true
+		echo "трафик-профиль (топ-10 по медиане; домен | сегодня Б | медиана Б/сут):"
+		awk -F'|' -v tf="$TP_TODAY" '
+			BEGIN { while ((getline l < tf) > 0) { n=split(l,a,"|"); if(n>=2) tb[a[1]]=a[2]+0 } close(tf) }
+			NF==3 { b[$1]+=$3; d[$1]=1 }
+			END { for (dom in d) printf "%s|%d|%d\n", dom, (dom in tb)?tb[dom]:0, b[dom] }' "$TP" 2>/dev/null \
+			| sort -t'|' -k3,3rn | head -n 10
+		echo "кулдауны профиля:"; cat "$TP_FIRED" 2>/dev/null || true ;;
 	forget-udp)
 		[ -n "${2:-}" ] || { echo "usage: sb-learn forget-udp <сеть/24>" >&2; exit 2; }
 		drop "$USTATE" "$2"; write_ruleset_ip && log "UDP $2 забыта вручную" ;;
@@ -1004,5 +1210,5 @@ case "${1:-}" in
 		[ -n "${2:-}" ] || { echo "usage: sb-learn forget <домен>" >&2; exit 2; }
 		drop "$STATE" "$2"; drop "$STATE_D" "$2"
 		write_ruleset && write_ruleset_d && log "$2 забыт вручную" ;;
-	*) echo "usage: sb-learn tick | observe | evaluate | status | ab <хост> | forget <домен> | forget-udp <сеть/24>" >&2; exit 2 ;;
+	*) echo "usage: sb-learn tick | observe | evaluate | status | tp-detect | ab <хост> | forget <домен> | forget-udp <сеть/24>" >&2; exit 2 ;;
 esac

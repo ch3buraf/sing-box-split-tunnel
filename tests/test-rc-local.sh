@@ -15,13 +15,11 @@ t() {
 t 'sh -n rc.local' 0 "$(sh -n "$RC"; echo $?)"
 t 'sh -n теста' 0 "$(sh -n "$0"; echo $?)"
 active=$(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$RC")
-boot=$(printf '%s\n' "$active" | grep '/opt/etc/zapret[.]sh')
+# Фоновая строка, чью отказоустойчивость проверяем: восстановление ядра 1.14 после ребута.
+boot=$(printf '%s\n' "$active" | grep '( sleep 90; sh /etc/sing-box/restore114[.]sh ) &')
 t 'единственная строка запуска' 1 "$(printf '%s\n' "$boot" | grep -c .)"
-# Строгий allowlist перед исполнением: без source/eval/exec, обхода гвардов,
-# записи в конфиг/крон/rc.local, прямого запуска движка или перехвата nft.
-expected='( sleep 120 && sh /opt/etc/zapret.sh start ) >/dev/null 2>&1 &'
-t 'безопасный фоновый вызов штатного start' "$expected" "$boot"
-t 'нет обхода гвардов и прямого управления полосой' 0 "$(printf '%s\n' "$active" | grep -Ec 'ZAPRET_|tpws|nfqws|zapret[.]nft|inet[[:space:]]+zapret|redirect to :10900')"
+expected='( sleep 90; sh /etc/sing-box/restore114.sh ) &'
+t 'безопасный фоновый вызов штатного restore114' "$expected" "$boot"
 
 if [ "$boot" = "$expected" ]; then
     cd "$ROOT" || exit 1
@@ -33,12 +31,11 @@ if [ "$boot" = "$expected" ]; then
     export T
     before=$(cksum < "$RC")
     # Функции подменяют только sleep и sh в извлечённой строке.
-    # Мок start моделирует существующий PID-гард; реальный zapret не запускается.
     harness='
 sleep() { printf "%s\n" "$*" >> "$T/sleeps"; return "${SLEEP_RC:-0}"; }
 sh() {
     printf "%s\n" "$*" >> "$T/calls"
-    [ "$#" = 2 ] && [ "$1" = /opt/etc/zapret.sh ] && [ "$2" = start ] || return 99
+    [ "$#" = 1 ] && [ "$1" = /etc/sing-box/restore114.sh ] || return 99
     [ "${START_RC:-0}" = 0 ] || return "$START_RC"
     if [ ! -f "$T/alive" ]; then
         : > "$T/alive"
@@ -58,8 +55,8 @@ wait
     t 'повторный запуск продолжает rc.local' continued "$(run)"
     t 'оба вызова дошли до штатного start' 2 "$(wc -l < "$T/calls" | tr -d ' ')"
     t 'PID-гард не создаёт второй движок' 1 "$(wc -l < "$T/starts" | tr -d ' ')"
-    t 'задержка перед каждым запуском' '120
-120' "$(cat "$T/sleeps")"
+    t 'задержка перед каждым запуском' '90
+90' "$(cat "$T/sleeps")"
     for code in 1 2 126 127 137; do
         t "ошибка start $code не прерывает rc.local" continued "$(START_RC=$code run)"
     done

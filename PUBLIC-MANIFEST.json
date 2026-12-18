@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-10 02:58:56",
+  "generated_at": "2026-12-18 12:54:41",
   "source_commit": "0053b5967995863be0bf5eae7fe6709d3a00d1fc",
   "excluded": [
     {
@@ -24,7 +24,7 @@
     },
     {
       "path": "SOURCES.md",
-      "why": "переезжает в docs/SOURCES.md (правленная копия)"
+      "why": "внутренний реестр ресёрча; публичный справочник — public/docs/SOURCES.md"
     },
     {
       "path": "clone-core.py",
@@ -117,38 +117,44 @@
     {
       "src": "build-rulesets.py",
       "dst": "build-rulesets.py",
-      "bytes": 24861,
-      "sha256": "97e8a15b8dadadef"
+      "bytes": 27779,
+      "sha256": "b90b19704b5e1c36"
     },
     {
       "src": "router_files.py",
       "dst": "router_files.py",
-      "bytes": 3045,
-      "sha256": "77378b3314422bec"
+      "bytes": 2887,
+      "sha256": "09cd7e9e9c98270f"
     },
     {
       "src": "deploy-ax3000.py",
       "dst": "deploy-ax3000.py",
-      "bytes": 25910,
-      "sha256": "5556f59b6513e431"
+      "bytes": 25851,
+      "sha256": "cc2af8df69363794"
     },
     {
       "src": "dry-run-config.py",
       "dst": "dry-run-config.py",
-      "bytes": 11085,
-      "sha256": "0b4de3fee7de4fad"
+      "bytes": 22316,
+      "sha256": "cbbf79dc48219895"
     },
     {
       "src": "dry-run-pc.py",
       "dst": "dry-run-pc.py",
-      "bytes": 8881,
-      "sha256": "3694d7c9da44cf3a"
+      "bytes": 8168,
+      "sha256": "5dd3c49c8fa70451"
+    },
+    {
+      "src": "pc_candidate.py",
+      "dst": "pc_candidate.py",
+      "bytes": 7555,
+      "sha256": "2dc36df29240e6ea"
     },
     {
       "src": "diag-ax3000.py",
       "dst": "diag-ax3000.py",
-      "bytes": 70819,
-      "sha256": "69357bff409535a0"
+      "bytes": 77071,
+      "sha256": "6bd5ee111543cb9e"
     },
     {
       "src": "push-router-scripts.py",
@@ -165,8 +171,8 @@
     {
       "src": "setup-core.py",
       "dst": "setup-core.py",
-      "bytes": 24440,
-      "sha256": "e3bc267d0e0bb4e7"
+      "bytes": 22543,
+      "sha256": "6230cf78214c57e6"
     },
     {
       "src": "restore114-upload.py",
@@ -181,22 +187,16 @@
       "sha256": "0eca6185b2a9da7a"
     },
     {
-      "src": "upload-tpws.py",
-      "dst": "upload-tpws.py",
-      "bytes": 5740,
-      "sha256": "de19ccc3a5b972bf"
-    },
-    {
       "src": "split-mode.py",
       "dst": "split-mode.py",
-      "bytes": 9008,
-      "sha256": "e7179bb69427dc1d"
+      "bytes": 14618,
+      "sha256": "76003075a6a3cad3"
     },
     {
       "src": "verify-split.py",
       "dst": "verify-split.py",
-      "bytes": 3578,
-      "sha256": "dd497935eb340e5b"
+      "bytes": 3696,
+      "sha256": "c81de6293cb2570a"
     },
     {
       "src": "pull-rotated.py",
@@ -213,8 +213,8 @@
     {
       "src": "build-xray-bridge.py",
       "dst": "build-xray-bridge.py",
-      "bytes": 9116,
-      "sha256": "32c7d33f58b02b23"
+      "bytes": 9088,
+      "sha256": "2b294b066ae73304"
     },
     {
       "src": "prune-nodes.py",
@@ -237,8 +237,14 @@
     {
       "src": "web-board.py",
       "dst": "web-board.py",
-      "bytes": 81972,
-      "sha256": "dd6e65a742511dbf"
+      "bytes": 256420,
+      "sha256": "19f6c216576a5749"
+    },
+    {
+      "src": "web_traffic.py",
+      "dst": "web_traffic.py",
+      "bytes": 39470,
+      "sha256": "6153926a4aa62651"
     },
     {
       "src": "web-board.bat",
@@ -267,8 +273,8 @@
     {
       "src": "diag-log-24h.sh",
       "dst": "diag-log-24h.sh",
-      "bytes": 1955,
-      "sha256": "e7743d42f76c55a1"
+      "bytes": 2482,
+      "sha256": "9aabd5ee95e1441f"
     },
     {
       "src": "tools\\build-slim-core.ps1",
@@ -277,16 +283,28 @@
       "sha256": "6b09903645937fff"
     },
     {
+      "src": "tools\\sched-task.ps1",
+      "dst": "sched-task.ps1",
+      "bytes": 5657,
+      "sha256": "7d463ae4673eca95"
+    },
+    {
+      "src": "web-board-task.ps1",
+      "dst": "web-board-task.ps1",
+      "bytes": 1233,
+      "sha256": "6456998b4ee18587"
+    },
+    {
       "src": "monitor\\watch-rungate.py",
       "dst": "watch-rungate.py",
-      "bytes": 17762,
-      "sha256": "affbbff83372eaa9"
+      "bytes": 8154,
+      "sha256": "137492a5df4736ef"
     },
     {
       "src": "monitor\\watch-task.ps1",
       "dst": "watch-task.ps1",
-      "bytes": 3092,
-      "sha256": "bf985da70009f886"
+      "bytes": 1575,
+      "sha256": "fe031a01fe5e2de7"
     },
     {
       "src": "reserve\\refresh-sources.json",
@@ -304,7 +322,7 @@
       "src": "reserve\\add-freenodes.py",
       "dst": "add-freenodes.py",
       "bytes": 26136,
-      "sha256": "9005165313ecf80f"
+      "sha256": "4dcfe9b749c76da4"
     },
     {
       "src": "reserve\\probe-free-nodes.py",
@@ -315,14 +333,14 @@
     {
       "src": "out\\FINAL\\rulesets\\user-tunnel.json",
       "dst": "user-tunnel.json",
-      "bytes": 788,
-      "sha256": "7aacdfc4c170857d"
+      "bytes": 2705,
+      "sha256": "51c9bcac7e584e25"
     },
     {
       "src": "out\\FINAL\\rulesets\\user-direct.json",
       "dst": "user-direct.json",
-      "bytes": 1407,
-      "sha256": "0d4c27a984d19172"
+      "bytes": 1475,
+      "sha256": "8c7831c5aedf3b32"
     },
     {
       "src": "out\\FINAL\\rulesets\\ads-allow.json",
@@ -355,12 +373,6 @@
       "sha256": "4831a2a60a77807b"
     },
     {
-      "src": "out\\FINAL\\rulesets\\zapret-direct.json",
-      "dst": "zapret-direct.json",
-      "bytes": 97,
-      "sha256": "e6476e3021c605ba"
-    },
-    {
       "src": "jeton\\crontab",
       "dst": "crontab",
       "bytes": 548,
@@ -369,8 +381,8 @@
     {
       "src": "jeton\\discord-udp.sh",
       "dst": "discord-udp.sh",
-      "bytes": 2989,
-      "sha256": "ccb09397c4d2baf9"
+      "bytes": 3414,
+      "sha256": "5f178220b9ea20e5"
     },
     {
       "src": "jeton\\dns-pool.sh",
@@ -393,8 +405,8 @@
     {
       "src": "jeton\\rc.local",
       "dst": "rc.local",
-      "bytes": 4759,
-      "sha256": "b7a456fb2c9e31fc"
+      "bytes": 4456,
+      "sha256": "3e0e200960e9a1a7"
     },
     {
       "src": "jeton\\restore114.sh",
@@ -417,20 +429,20 @@
     {
       "src": "jeton\\sb-learn",
       "dst": "sb-learn",
-      "bytes": 72347,
-      "sha256": "53fee373c9d46316"
+      "bytes": 84067,
+      "sha256": "21379761e77df58a"
     },
     {
       "src": "jeton\\sb-seed",
       "dst": "sb-seed",
-      "bytes": 6340,
-      "sha256": "852cc417bfd07a1f"
+      "bytes": 5802,
+      "sha256": "c71b508a53cc448c"
     },
     {
       "src": "jeton\\sing-box.init",
       "dst": "sing-box.init",
-      "bytes": 3966,
-      "sha256": "934aa8072d3d694a"
+      "bytes": 4781,
+      "sha256": "7d423dc35e4143d5"
     },
     {
       "src": "jeton\\sub-rotate.sh",
@@ -453,32 +465,14 @@
     {
       "src": "jeton\\subhub",
       "dst": "subhub",
-      "bytes": 23381,
-      "sha256": "1c2d63a9585b326c"
+      "bytes": 23719,
+      "sha256": "a3f6eef1f711e946"
     },
     {
       "src": "jeton\\subhub-pool",
       "dst": "subhub-pool",
-      "bytes": 58925,
-      "sha256": "32b94796a61e482a"
-    },
-    {
-      "src": "jeton\\zapret.hostlist",
-      "dst": "zapret.hostlist",
-      "bytes": 704,
-      "sha256": "93f7e2f645dba76e"
-    },
-    {
-      "src": "jeton\\zapret.nft",
-      "dst": "zapret.nft",
-      "bytes": 1253,
-      "sha256": "a4b4e2d5b7d27a87"
-    },
-    {
-      "src": "jeton\\zapret.sh",
-      "dst": "zapret.sh",
-      "bytes": 26778,
-      "sha256": "3f75dd06fa660c81"
+      "bytes": 60126,
+      "sha256": "bcc9303c1ebecce3"
     },
     {
       "src": "tests\\dnspool-mock\\bin\\curl",
@@ -699,8 +693,8 @@
     {
       "src": "tests\\test-rc-local.sh",
       "dst": "test-rc-local.sh",
-      "bytes": 5176,
-      "sha256": "5c81156e46439763"
+      "bytes": 4760,
+      "sha256": "4360f8a1b864d15c"
     },
     {
       "src": "tests\\test-restore114.sh",
@@ -721,28 +715,34 @@
       "sha256": "f272e82a5d273a5e"
     },
     {
+      "src": "tests\\test-sing-box-env.sh",
+      "dst": "test-sing-box-env.sh",
+      "bytes": 2798,
+      "sha256": "57ba0bdb8225f1c6"
+    },
+    {
       "src": "tests\\test-sub-rotate.sh",
       "dst": "test-sub-rotate.sh",
-      "bytes": 20377,
-      "sha256": "afef30437bcc6bb5"
+      "bytes": 20378,
+      "sha256": "fa83d93eb263fb6c"
     },
     {
       "src": "tests\\test-sub-sync.sh",
       "dst": "test-sub-sync.sh",
-      "bytes": 15357,
-      "sha256": "ee2999d19aaeb5dd"
+      "bytes": 15365,
+      "sha256": "9cbf7a6689aa9fdc"
+    },
+    {
+      "src": "tests\\test-traffic-profile.sh",
+      "dst": "test-traffic-profile.sh",
+      "bytes": 11868,
+      "sha256": "c1cb57b591670215"
     },
     {
       "src": "tests\\test-subhub-pool.sh",
       "dst": "test-subhub-pool.sh",
       "bytes": 32750,
       "sha256": "b3c35afd6f2cf5fd"
-    },
-    {
-      "src": "tests\\test-zapret.sh",
-      "dst": "test-zapret.sh",
-      "bytes": 22134,
-      "sha256": "b6e40729dd67493e"
     },
     {
       "src": "tests\\test_add_native_copies.py",
@@ -765,20 +765,50 @@
     {
       "src": "tests\\test_deploy_rulesets.py",
       "dst": "test_deploy_rulesets.py",
-      "bytes": 5706,
-      "sha256": "02978d8948903809"
+      "bytes": 4559,
+      "sha256": "3ca7c78de944a82d"
     },
     {
       "src": "tests\\test_diag_health.py",
       "dst": "test_diag_health.py",
-      "bytes": 6598,
-      "sha256": "df928f548c935f45"
+      "bytes": 5601,
+      "sha256": "268d9306ed1c8808"
+    },
+    {
+      "src": "tests\\test_diag_mem.py",
+      "dst": "test_diag_mem.py",
+      "bytes": 2163,
+      "sha256": "281b4702ae083e6c"
+    },
+    {
+      "src": "tests\\test_diag_window.py",
+      "dst": "test_diag_window.py",
+      "bytes": 10387,
+      "sha256": "a3d22673257ec906"
+    },
+    {
+      "src": "tests\\test_discord_voice_subnets.py",
+      "dst": "test_discord_voice_subnets.py",
+      "bytes": 9783,
+      "sha256": "11e5dc43796b8f40"
+    },
+    {
+      "src": "tests\\test_dry_run_config_pc.py",
+      "dst": "test_dry_run_config_pc.py",
+      "bytes": 5319,
+      "sha256": "b30e5cbe090c4936"
     },
     {
       "src": "tests\\test_dry_run_pc.py",
       "dst": "test_dry_run_pc.py",
       "bytes": 3178,
       "sha256": "f23a28d31b4303a4"
+    },
+    {
+      "src": "tests\\test_pc_candidate.py",
+      "dst": "test_pc_candidate.py",
+      "bytes": 6391,
+      "sha256": "1d03f0269603d988"
     },
     {
       "src": "tests\\test_prune_nodes.py",
@@ -799,52 +829,16 @@
       "sha256": "74b936c39979de52"
     },
     {
-      "src": "tests\\test_upload_tpws.py",
-      "dst": "test_upload_tpws.py",
-      "bytes": 5192,
-      "sha256": "7599211ba5c12dc1"
-    },
-    {
       "src": "tests\\test_web_board.py",
       "dst": "test_web_board.py",
-      "bytes": 6777,
-      "sha256": "c20009ff9281e582"
+      "bytes": 37890,
+      "sha256": "35d6460666a243c7"
     },
     {
-      "src": "tests\\zapret-mock\\bin\\ip",
-      "dst": "ip",
-      "bytes": 265,
-      "sha256": "0f2df87f2ef0cc2b"
-    },
-    {
-      "src": "tests\\zapret-mock\\bin\\netstat",
-      "dst": "netstat",
-      "bytes": 374,
-      "sha256": "876de76202c9a595"
-    },
-    {
-      "src": "tests\\zapret-mock\\bin\\nft",
-      "dst": "nft",
-      "bytes": 1311,
-      "sha256": "a5e678a4268837d3"
-    },
-    {
-      "src": "tests\\zapret-mock\\bin\\nslookup",
-      "dst": "nslookup",
-      "bytes": 349,
-      "sha256": "717c297179dd40ad"
-    },
-    {
-      "src": "tests\\zapret-mock\\bin\\start-stop-daemon",
-      "dst": "start-stop-daemon",
-      "bytes": 632,
-      "sha256": "3743f34eff783536"
-    },
-    {
-      "src": "tests\\zapret-mock\\bin\\tpws",
-      "dst": "tpws",
-      "bytes": 527,
-      "sha256": "b7ab459412553ba2"
+      "src": "tests\\test_web_traffic.py",
+      "dst": "test_web_traffic.py",
+      "bytes": 25103,
+      "sha256": "c862bea732d32614"
     },
     {
       "src": "public\\.gitattributes",
@@ -855,14 +849,14 @@
     {
       "src": "public\\.gitignore",
       "dst": ".gitignore",
-      "bytes": 796,
-      "sha256": "831b290c74612949"
+      "bytes": 738,
+      "sha256": "c48855fa82ddaf55"
     },
     {
       "src": "public\\docs\\ARCHITECTURE.md",
       "dst": "ARCHITECTURE.md",
-      "bytes": 15029,
-      "sha256": "f787af7c908146a4"
+      "bytes": 14629,
+      "sha256": "7b2b088380799554"
     },
     {
       "src": "public\\docs\\FREE-NODES.md",
@@ -873,8 +867,14 @@
     {
       "src": "public\\docs\\INSTALL.md",
       "dst": "INSTALL.md",
-      "bytes": 12371,
-      "sha256": "dc84c8591b48a753"
+      "bytes": 11708,
+      "sha256": "b5bf2af3ee6194c6"
+    },
+    {
+      "src": "public\\docs\\SOURCES.md",
+      "dst": "SOURCES.md",
+      "bytes": 2100,
+      "sha256": "f7edb0a2b7574a8d"
     },
     {
       "src": "public\\docs\\SUBSCRIPTIONS.md",
@@ -885,8 +885,8 @@
     {
       "src": "public\\docs\\TROUBLESHOOTING.md",
       "dst": "TROUBLESHOOTING.md",
-      "bytes": 14960,
-      "sha256": "ccc92cc006801786"
+      "bytes": 14284,
+      "sha256": "15e2740bdf445038"
     },
     {
       "src": "public\\LICENSE",
@@ -897,14 +897,14 @@
     {
       "src": "public\\NOTICE.md",
       "dst": "NOTICE.md",
-      "bytes": 2204,
-      "sha256": "c33ee35eb107ec03"
+      "bytes": 1872,
+      "sha256": "d8237b237dd39388"
     },
     {
       "src": "public\\README.md",
       "dst": "README.md",
-      "bytes": 6606,
-      "sha256": "862a01c76d2a4260"
+      "bytes": 8428,
+      "sha256": "795a3ae87ceb9f7d"
     }
   ]
 }

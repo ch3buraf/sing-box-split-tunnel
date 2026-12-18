@@ -47,7 +47,7 @@ EOF
 
 # ---- fixtures: provb (happ = JSON array of 2 configs; plain = text links) ----
 cat > "$FIX/provb.happ" <<'EOF'
-[{"remarks":"Германия #1","outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"1.1.1.1","port":443,"users":[{"id":"aaaa1111-1111-1111-1111-111111111111","flow":"xtls-rprx-vision","encryption":"none","level":0}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"show":false,"fingerprint":"firefox","serverName":"de.example.com","publicKey":"JKKKKKKK111122223333444455556666","shortId":"12ab","spiderX":""}},"tag":"p1"},{"protocol":"vless","settings":{"vnext":[{"address":"2.2.2.2","port":443,"users":[{"id":"bbbb2222-2222-2222-2222-222222222222","flow":"xtls-rprx-vision","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"fingerprint":"firefox","serverName":"de2.example.com","publicKey":"NNNNNNNN888877776666555544443333","shortId":"cd34"}},"tag":"p2"}],"routing":{}},{"remarks":"Нидерланды","outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"3.3.3.3","port":443,"users":[{"id":"cccc3333-3333-3333-3333-333333333333","flow":"xtls-rprx-vision"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"fingerprint":"firefox","serverName":"nl.example.com","publicKey":"OOOOOOOO111122223333444455556666","shortId":"ef56"}},"tag":"p3"},{"protocol":"trojan","settings":{"servers":[{"address":"4.4.4.4","port":443,"password":"pwJERA"}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"nl2.example.com","fingerprint":"firefox","alpn":["h2","http/1.1"]}},"tag":"p4"},{"protocol":"freedom","settings":{},"tag":"direct"}]}]
+[{"remarks":"Германия #1","outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"1.1.1.1","port":443,"users":[{"id":"aaaa1111-1111-1111-1111-111111111111","flow":"xtls-rprx-vision","encryption":"none","level":0}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"show":false,"fingerprint":"firefox","serverName":"de.example.com","publicKey":"JKKKKKKK111122223333444455556666","shortId":"12ab","spiderX":""}},"tag":"p1"},{"protocol":"vless","settings":{"vnext":[{"address":"2.2.2.2","port":443,"users":[{"id":"bbbb2222-2222-2222-2222-222222222222","flow":"xtls-rprx-vision","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"fingerprint":"firefox","serverName":"de2.example.com","publicKey":"NNNNNNNN888877776666555544443333","shortId":"cd34"}},"tag":"p2"}],"routing":{}},{"remarks":"Нидерланды","outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"3.3.3.3","port":443,"users":[{"id":"cccc3333-3333-3333-3333-333333333333","flow":"xtls-rprx-vision"}]}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"fingerprint":"firefox","serverName":"nl.example.com","publicKey":"OOOOOOOO111122223333444455556666","shortId":"ef56"}},"tag":"p3"},{"protocol":"trojan","settings":{"servers":[{"address":"4.4.4.4","port":443,"password":"pwprovb"}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"nl2.example.com","fingerprint":"firefox","alpn":["h2","http/1.1"]}},"tag":"p4"},{"protocol":"freedom","settings":{},"tag":"direct"}]}]
 EOF
 cat > "$FIX/provb.plain" <<'EOF'
 vless://aaaa1111-1111-1111-1111-111111111111@1.1.1.1:443?type=tcp&security=reality&sni=de.example.com&fp=firefox&pbk=JKKKKKKK111122223333444455556666&sid=12ab&flow=xtls-rprx-vision#DE-link
@@ -71,8 +71,8 @@ cat > "$FIX/prova.happ" <<'EOF'
 {"remarks":"Британия","outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"9.9.9.9","port":443,"users":[{"id":"bbbb9999-9999-9999-9999-999999999999","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"b3.example.com","fingerprint":"chrome","alpn":["h2","http/1.1"]}},"tag":"p1"},{"protocol":"freedom","settings":{},"tag":"direct"}]}
 EOF
 cat > "$FIX/prova.plain" <<'EOF'
-trojan://pwBVPN1@7.7.7.9:443?security=tls&sni=b1.example.com#Б1
-trojan://pwBVPN2@8.8.8.8:8443?security=tls&sni=b2.example.com#Б2
+trojan://pwprova1@7.7.7.9:443?security=tls&sni=b1.example.com#Б1
+trojan://pwprova2@8.8.8.8:8443?security=tls&sni=b2.example.com#Б2
 EOF
 
 STATE="$T/sub-sync.state"
@@ -121,7 +121,7 @@ t "E dedup 1.1.1.1 once" 1 "$(grep -c '^provb|.*|1\.1\.1\.1|' "$STATE")"
 t "F no 0.0.0.0" 0 "$(grep -c '|0\.0\.0\.0|' "$STATE")"
 
 # ---------- M. no plaintext secrets ----------
-for s in "aaaa1111-1111-1111" "bbbb9999-9999" "passw0rdTROJAN" "pwBVPN1" "99999999-8888"; do
+for s in "aaaa1111-1111-1111" "bbbb9999-9999" "passw0rdTROJAN" "pwprova1" "99999999-8888"; do
 	t "M no secret $s" 0 "$(grep -c "$s" "$STATE" "$T/subhub.log" | awk -F: '{s+=$2} END{print s+0}')"
 done
 
@@ -197,7 +197,7 @@ t "rotator output relayed" 1 "$(printf '%s' "$out" | grep -c 'mock-rotate: ok')"
 t "raw keeps full REALITY key" 1 "$(grep -c '|JKKKKKKK111122223333444455556666|' "$T/hook.log.raw/raw.provb")"
 t "raw keeps the secret" 1 "$(grep -c '|1\.1\.1\.1|443|.*|aaaa1111-[0-9a-f-]\{27\}$' "$T/hook.log.raw/raw.provb")"
 t "state keeps pbk8 only" 0 "$(grep -c 'JKKKKKKK1111' "$STATE")"
-t "state has no secret" 0 "$(grep -c 'aaaa1111-\|pwJERA\|pwBVPN' "$STATE")"
+t "state has no secret" 0 "$(grep -c 'aaaa1111-\|pwprovb\|pwprova' "$STATE")"
 t "raw files removed after run" 0 "$(ls -d "$T"/sub-sync.?????? 2>/dev/null | wc -l | tr -d ' ')"
 : > "$T/hook.log"
 out=$(MOCK_FAIL_provb=1 run apply)
@@ -221,8 +221,8 @@ mv "$T/sub-rotate-hook.off" "$T/sub-rotate-hook"
 # ---------- shrink guard: provider suddenly lists < half of known nodes ----------
 cp "$STATE" "$T/state.before-shrink"
 cp "$FIX/provb.happ" "$FIX/provb.full"; cp "$FIX/provb.plain" "$FIX/provb.fullp"
-printf '%s\n' '{"remarks":"x","outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"4.4.4.4","port":443,"password":"pwJERA"}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"nl2.example.com"}},"tag":"p4"}]}' > "$FIX/provb.happ"
-printf '%s\n' 'trojan://pwJERA@4.4.4.4:443?security=tls&sni=nl2.example.com#x' > "$FIX/provb.plain"
+printf '%s\n' '{"remarks":"x","outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"4.4.4.4","port":443,"password":"pwprovb"}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"nl2.example.com"}},"tag":"p4"}]}' > "$FIX/provb.happ"
+printf '%s\n' 'trojan://pwprovb@4.4.4.4:443?security=tls&sni=nl2.example.com#x' > "$FIX/provb.plain"
 : > "$T/hook.log"
 out=$(run apply)
 t "shrink guard rc=20" 20 "$?"

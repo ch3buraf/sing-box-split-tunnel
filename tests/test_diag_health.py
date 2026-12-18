@@ -7,7 +7,6 @@ import importlib.util
 import os
 import re
 import sys
-from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location("diag_ax3000", os.path.join(ROOT, "diag-ax3000.py"))
@@ -107,50 +106,25 @@ def _health_probe_url(key: str):
     return None
 
 
-def _band_domains():
-    """Домены полосы (jeton/zapret.hostlist) - те, что уходят в zapret-socks."""
-    path = Path(ROOT) / "jeton" / "zapret.hostlist"
-    out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#"):
-            out.append(line.lower())
-    return out
+def test_tunnel_probe_is_discord():
+    """Проба тоннеля health идёт через Discord (не через YouTube).
 
-
-def test_tunnel_probe_is_not_a_band_domain():
-    """Проба тоннеля не должна идти через домен полосы.
-
-    09.12.2026: health мерил тоннель через www.youtube.com, но YouTube уходит в полосу
-    (zapret-direct -> zapret-socks). RST от DPI давал 000 примерно в 3 пробах из 8, и
-    строка «тоннель пропускает трафик» краснела, хотя тоннель был жив (Discord 8/8).
+    09.12.2026: health мерил тоннель через www.youtube.com, который режется DPI на SNI —
+    RST давал 000 примерно в 3 пробах из 8, и строка «тоннель пропускает трафик» краснела,
+    хотя тоннель был жив (Discord 8/8).
     """
     url = _health_probe_url("tun")
     assert url, "в HEALTH_SH нет пробы tun="
     host = url.split(":")[0].lower()
-    for dom in _band_domains():
-        assert not (host == dom or host.endswith("." + dom)), (
-            f"проба тоннеля идёт через домен полосы: {host} (полоса: {dom})"
-        )
-
-
-def test_band_probe_is_a_band_domain():
-    """Строка полосы, наоборот, должна мерить домен полосы."""
-    url = _health_probe_url("band")
-    assert url, "в HEALTH_SH нет пробы band="
-    host = url.split(":")[0].lower()
-    assert any(host == d or host.endswith("." + d) for d in _band_domains()), (
-        f"проба полосы идёт не через домен полосы: {host}"
+    assert host == "discord.com" or host.endswith(".discord.com"), (
+        f"проба тоннеля идёт не через Discord: {host}"
     )
 
 
-def test_band_ok_tolerates_flapping():
-    """Полоса флапает сама: зелёная при >=1 успешной пробе из трёх, красная при нуле."""
-    assert diag.band_ok("1/3") is True
-    assert diag.band_ok("3/3") is True
-    assert diag.band_ok("0/3") is False
-    assert diag.band_ok("нет") is False
-    assert diag.band_ok("") is False
+def test_no_band_probe_in_health():
+    """Снятого слоя обхода DPI в health больше нет: ни пробы band=, ни функции band_ok()."""
+    assert "band=" not in diag.HEALTH_SH, "в HEALTH_SH осталась проба band="
+    assert not hasattr(diag, "band_ok"), "в diag-ax3000.py осталась функция band_ok()"
 
 
 if __name__ == "__main__":

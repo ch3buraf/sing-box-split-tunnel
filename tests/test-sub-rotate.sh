@@ -202,7 +202,7 @@ t "10 others ok" ok "$(ledger pay-prova-NL@xr)"
 
 # ---- 11. target already used verbatim by another managed node -> not a rotation ----
 setup
-# Jera-style shared REALITY params: PL gets FI's sni/pbk/sid and an old address; PL is gone
+# provb-style shared REALITY params: PL gets FI's sni/pbk/sid and an old address; PL is gone
 # from the subscription. FI's exact tuple is then PL's only one-group neighbour (address):
 # without the guard PL would be "rotated" into a duplicate of FI.
 grep -v 'pl.provc' "$T/raw/raw.provc" > "$T/raw/x" && mv "$T/raw/x" "$T/raw/raw.provc"

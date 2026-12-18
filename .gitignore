@@ -17,7 +17,6 @@ out/FINAL/rulesets/*
 !out/FINAL/rulesets/learned-tunnel.json
 !out/FINAL/rulesets/learned-tunnel-ip.json
 !out/FINAL/rulesets/tunnel-default.json
-!out/FINAL/rulesets/zapret-direct.json
 
 # результаты add-subscription.py (живые ключи нод)
 out/*/
@@ -28,5 +27,4 @@ out/*/
 
 # бинари сборки
 out/sing-box-*/
-out/zapret-tpws-*/
 out/xray-*/

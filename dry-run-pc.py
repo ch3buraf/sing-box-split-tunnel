@@ -13,6 +13,9 @@ rule-set'ы и DNS-транспорты стартуют только на run, 
 DNS-вход резолвит ya.ru. Справочно (не влияет на rc): запросы через mixed-вход кандидата — с ПК трафик идёт
 поверх тоннеля роутера (правило 12: проба с ПК нечестна), решения о нодах отсюда не делать.
 Не проверяется: legacy-ядро 1.12 (его `check` делает deploy-ax3000.py на роутере), tun/redirect/nft.
+
+Подготовка кандидата — общие чистые функции в `pc_candidate.py` (12.12): этот гейт и
+`dry-run-config.py` делят правила «что убрать/куда сдвинуть», чтобы они не разъехались.
 """
 import json
 import os
@@ -25,6 +28,9 @@ import tempfile
 import time
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pc_candidate as pcc  # noqa: E402  (общие чистые функции подготовки кандидата)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 SB = os.path.join(HERE, "out", "sing-box-1.14.4-windows", "sing-box.exe")
 RSDIR = os.path.join(HERE, "out", "FINAL", "rulesets")
@@ -33,46 +39,25 @@ DROP_INBOUNDS = ("tun", "redirect", "tproxy")
 
 
 def pc_candidate(cfg, rsdir, ports, workdir):
-    """Боевой конфиг -> конфиг для запуска на ПК. Чистая функция (тест: tests/test_dry_run_pc.py)."""
-    c = json.loads(json.dumps(cfg))
-    notes = []
-    kept = []
-    for i in c.get("inbounds", []):
-        if i.get("type") in DROP_INBOUNDS:
-            notes.append(f"вход {i.get('tag')} ({i.get('type')}) убран — на ПК его нет")
-            continue
-        i["listen"] = "127.0.0.1"
-        if i.get("type") == "mixed":
-            i["listen_port"] = ports["mixed"]
-        elif i.get("type") == "direct":
-            i["listen_port"] = ports["dns"]
-        kept.append(i)
-    c["inbounds"] = kept
-    for rs in c.get("route", {}).get("rule_set", []):
-        if rs.get("type") != "local":
-            continue
-        tag = rs["tag"]
-        srs, js = os.path.join(rsdir, tag + ".srs"), os.path.join(rsdir, tag + ".json")
-        if rs.get("format") == "binary" and os.path.exists(srs):
-            rs["path"] = srs
-        elif os.path.exists(js):
-            rs["path"], rs["format"] = js, "source"
-        else:
-            raise FileNotFoundError(f"rule-set {tag}: нет ни {srs}, ни {js} — сначала python build-rulesets.py")
-    for o in c.get("outbounds", []):   # urltest стартово опрашивает ВСЕ ноды — на пробе это лишний шум/нагрузка
-        if o.get("type") == "urltest":
-            o.update({"type": "selector", "default": (o.get("outbounds") or [None])[0]})
-            for k in ("url", "interval", "tolerance", "idle_timeout", "interrupt_exist_connections"):
-                o.pop(k, None)
-            notes.append(f"urltest {o['tag']} -> selector (без стартового опроса нод)")
+    """Боевой конфиг -> конфиг для запуска на ПК. Чистая функция (тест: tests/test_dry_run_pc.py).
+
+    Правила — в общем модуле `pc_candidate.py` (12.12). Здесь важно: DNS-вход типа
+    `direct` ОСТАВЛЯЕТСЯ (в отличие от гейта dry-run-config.py) — по нему идёт
+    живая проверка резолва ya.ru.
+    """
+    c, notes = pcc.drop_linux_inbounds(cfg, pcc.LINUX_ONLY)
+    c, n = pcc.shift_ports(c, ports)
+    notes += n
+    c, n = pcc.urltest_to_selector(c)
+    notes += n
+    c, n, missing = pcc.point_rulesets_to(c, rsdir)
+    if missing:
+        raise FileNotFoundError(
+            f"rule-set {missing[0]}: нет ни .srs, ни .json в {rsdir} — сначала python build-rulesets.py")
     exp = c.setdefault("experimental", {})
-    if "clash_api" in exp:
-        exp["clash_api"]["external_controller"] = f"127.0.0.1:{ports['api']}"
-    else:
-        exp["clash_api"] = {"external_controller": f"127.0.0.1:{ports['api']}"}
     if "cache_file" in exp:
         exp["cache_file"]["path"] = os.path.join(workdir, "cache.db")
-    c["log"] = {"level": "info", "timestamp": True, "output": os.path.join(workdir, "sb.log")}
+    c = pcc.set_log(c, workdir)
     return c, notes
 
 

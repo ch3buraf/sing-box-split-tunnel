@@ -93,7 +93,7 @@ python push-router-scripts.py rc.local crontab
 ```
 
 Первая команда заливает демоны и утилиты из `jeton/` в `/opt/etc/`: governor, watchdog,
-DNS-ротацию, рефлекс «на лету», самообучение, синхронизацию подписок, обход DPI. Вторая —
+DNS-ротацию, рефлекс «на лету», самообучение, синхронизацию подписок. Вторая —
 файлы автозапуска; без них не заработают governor и восстановление ядра после перезагрузки.
 Скрипты ничего не перезапускают. Ожидается: по строке на файл — путь на роутере и размер,
 код возврата `0`.
@@ -134,23 +134,7 @@ python diag-ax3000.py raw 'sh /etc/sing-box/restore114.sh'
 > Не считайте хеши больших файлов на роутере: чтение 74 МБ из zram идёт минутами и
 > обрывает Wi-Fi у беспроводных клиентов. Проверяйте размер через `ls -l`.
 
-## 9. Шаг 7. Обход DPI (движок полосы)
-
-Движок `tpws` работает локальным SOCKS-прокси и подключается к sing-box отдельным
-outbound'ом.
-
-```bash
-python upload-tpws.py
-python diag-ax3000.py raw 'sh /opt/etc/zapret.sh start'
-python diag-ax3000.py raw 'sh /opt/etc/zapret.sh status'
-```
-
-`upload-tpws.py` сверяет sha256 локального бинаря (`out/zapret-tpws-armv5/tpws`, либо
-свой путь через `--bin <путь>`), заливает его в `/opt/etc/tpws` и проверяет хеш на
-роутере; код возврата `0` при совпадении. В `status` должно быть видно таблицу
-`inet zapret` и процесс `tpws`. Остановка: `sh /opt/etc/zapret.sh stop`.
-
-## 10. Проверка после установки
+## 9. Проверка после установки
 
 ```bash
 python diag-ax3000.py health   # rc=0, если всё живо
@@ -160,8 +144,8 @@ python diag-ax3000.py mem      # память
 ```
 
 `health` проверяет, что sing-box запущен и защищён от OOM, нет осиротевших тестовых
-процессов, слушатели `7878/5335/9090/9091` на месте, тоннель пропускает трафик и обход DPI
-отвечает. Режим `all` = status + dns.
+процессов, слушатели `7878/5335/9090/9091` на месте и тоннель пропускает трафик.
+Режим `all` = status + dns.
 
 Раздельный тоннель:
 
@@ -175,17 +159,20 @@ python deploy-ax3000.py out/FINAL/ax3000-config.json
 
 Без аргумента `python split-mode.py` печатает текущее состояние режима.
 
-Дежурный мониторинг (раз в 5 минут проверяет канал, обход DPI и память):
+Дежурный мониторинг (раз в 5 минут проверяет доступ и состояние ядра):
 `python monitor/watch-rungate.py --interval 300`. Журнал — `out/monitor/night-watch.log`,
 один цикл — `--once`. Чтобы мониторинг пережил закрытие терминала, запускайте его
 отвязанно.
 
-Веб-панель (только чтение состояния роутера, LAN-only): `python web-board.py`, порт `8123`.
+Веб-панель (LAN-only, по умолчанию только чтение состояния роутера; трафик,
+пул, ротации, списки, устройства — см. [ARCHITECTURE.md](ARCHITECTURE.md)):
+`python web-board.py`, порт `8123` → `http://<IP-ноута>:8123`. Управляющие
+кнопки пишут аудит `[WEB]`, перезапусков sing-box нет.
 
 Тесты: `bash tests/test-restore114.sh` и `python -m pytest tests -q`. Ожидается: `ok=N fail=0`
 и `passed`, код возврата `0`.
 
-## 11. Что делать при ошибке
+## 10. Что делать при ошибке
 
 | Симптом | Что делать |
 |---|---|
@@ -201,7 +188,7 @@ python deploy-ax3000.py out/FINAL/ax3000-config.json
 Пошаговая диагностика: `python diag-ax3000.py raw 'netstat -tln'`, `raw 'free -m'`,
 `raw 'logread | tail -30'`.
 
-## 12. Откат
+## 11. Откат
 
 | Что | Как |
 |---|---|
@@ -209,11 +196,10 @@ python deploy-ax3000.py out/FINAL/ax3000-config.json
 | Конфиг | деплой откатывается сам; вручную — `ls -t /etc/sing-box/config.json.bak-*`, копия обратно, рестарт `/etc/init.d/sing-box` |
 | Раздельный тоннель | `python split-mode.py off` + деплой |
 | Правила | `python push-ruleset.py <тег>` перезаливает конкретный rule-set |
-| Обход DPI | `python diag-ax3000.py raw 'sh /opt/etc/zapret.sh stop'` |
 
 Ядро и формат конфига должны совпадать по версии (1.14 ↔ 1.12).
 
-## 13. Что дальше
+## 12. Что дальше
 
 [SUBSCRIPTIONS.md](SUBSCRIPTIONS.md) — подписки и ноды. [FREE-NODES.md](FREE-NODES.md) —
 резерв бесплатных нод. [ARCHITECTURE.md](ARCHITECTURE.md) — схема трафика.

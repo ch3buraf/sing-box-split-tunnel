@@ -50,10 +50,6 @@ HOME = {"host": "192.168.1.1", "user": "root", "pass": ""}
 HERE = os.path.dirname(os.path.abspath(__file__))
 KERNEL_BIN = os.path.join(HERE, "out", "sing-box-1.14.4-armv5", "sing-box")
 KERNEL_MD5 = "a3cdfb7cda75e60098795603464826ba"
-# Движок полосы (бинарь tpws) - нужен шагу «полоса»: заливает upload-tpws.py.
-# Хеш - тот же, что ждёт zapret.sh (TPWS_SHA256).
-ENGINE_BIN = os.path.join(HERE, "out", "zapret-tpws-armv5", "tpws")
-ENGINE_SHA256 = "19528d29ee87ab91492c3a2db50991e77df36c7340cf0bcc32126e0d4b03345f"
 # файлы, которых нет больше нигде: только они приезжают из живой системы в репозиторий
 SYNCABLE = {"rc.local": "/etc/rc.local", "crontab": "/etc/crontabs/root"}
 # секреты: нужны локально, но в git их нет (rule 15) — на плановую сборку не влияют
@@ -118,8 +114,7 @@ def cmd_plan():
     print("\nконфиг и данные:")
     for path in (router_files.FINAL_CFG,
                  os.path.join(HERE, "out", "bridge-creds.json"),
-                 KERNEL_BIN,
-                 ENGINE_BIN):
+                 KERNEL_BIN):
         if os.path.isfile(path):
             print(f"  ОК   {path[len(HERE) + 1:]:40s} {os.path.getsize(path):>9d} B")
         else:
@@ -136,13 +131,6 @@ def cmd_plan():
               f"{'' if m == KERNEL_MD5 else ' (ожидался ' + KERNEL_MD5 + ')'}")
         if m != KERNEL_MD5:
             missing.append(KERNEL_BIN + " (не 1.14.4-armv5)")
-    if os.path.isfile(ENGINE_BIN):
-        with open(ENGINE_BIN, "rb") as f:
-            esha = hashlib.sha256(f.read()).hexdigest()
-        print(f"  {'ОК  ' if esha == ENGINE_SHA256 else 'НЕТ '} движок полосы sha256 {esha}"
-              f"{'' if esha == ENGINE_SHA256 else ' (ожидался ' + ENGINE_SHA256 + ')'}")
-        if esha != ENGINE_SHA256:
-            missing.append(ENGINE_BIN + " (не тот движок tpws)")
     print("\nсекреты (нужны только для шага subs; в git их нет):")
     for rel in SECRETS:
         path = os.path.join(HERE, rel)
@@ -300,7 +288,7 @@ def cmd_deploy(webpass, rootpass, host="192.168.1.1"):
             raise SystemExit(f"STOP: {note} (rc={rc})\n{o or e}")
         return o
 
-    print("\n0/7 подготовка: крон на паузе, служба sing-box под uci, прошивочный singbox гасим")
+    print("\n0/6 подготовка: крон на паузе, служба sing-box под uci, прошивочный singbox гасим")
     run("/etc/init.d/cron stop")      # governor не должен тикать на прошивочном конфиге
     must("mkdir -p /opt/var/log/subhub /usr/share/sing-box", "каталоги журналов и workdir")
     must("uci -q get sing-box.main >/dev/null || uci set sing-box.main=sing-box; "
@@ -309,12 +297,12 @@ def cmd_deploy(webpass, rootpass, host="192.168.1.1"):
          "uci commit sing-box", "служба sing-box в uci (иначе init.d/sing-box не стартует)")
     run("[ -x /etc/init.d/singbox ] && { /etc/init.d/singbox stop; /etc/init.d/singbox disable; }; true")
 
-    print("\n1/7 стек из репо: скрипты + init")
+    print("\n1/6 стек из репо: скрипты + init")
     tool(["push-router-scripts.py", "--host", host, "--pass", rootpass], rootpass)
     print("    загрузочные файлы (rc.local, кронтаб) — явным списком")
     tool(["push-router-scripts.py", "rc.local", "crontab", "--host", host, "--pass", rootpass], rootpass)
 
-    print("\n2/7 ядро sing-box 1.14.4 (ДО конфига: прошивочный 1.12 не ест experimental)")
+    print("\n2/6 ядро sing-box 1.14.4 (ДО конфига: прошивочный 1.12 не ест experimental)")
     # rc=1 здесь допустим: restore114-upload.py проверяет clash_api :9090, а на новом роутере
     # её ещё нет (конфиг с clash_api приедет шагом 3). Поэтому проверяем ядро сами.
     tool(["restore114-upload.py", "--host", host, "--pass", rootpass], rootpass, ok=(0, 1))
@@ -324,7 +312,7 @@ def cmd_deploy(webpass, rootpass, host="192.168.1.1"):
                          f"конфиг FINAL не применять (его не примет прошивочный 1.12)")
     print(f"  ядро на месте: {ver}")
 
-    print("\n3/7 конфиг FINAL + rule-set'ы (check-first, автооткат по слушателям)")
+    print("\n3/6 конфиг FINAL + rule-set'ы (check-first, автооткат по слушателям)")
     args = ["deploy-ax3000.py", router_files.FINAL_CFG_REL, rootpass, "--host", host]
     o, _ = run("[ -s /etc/sing-box/config.json ] && echo yes || echo no")
     if "yes" not in o:
@@ -332,10 +320,10 @@ def cmd_deploy(webpass, rootpass, host="192.168.1.1"):
         print("    живого config.json нет → --reset-pool (пул сохранять нечего)")
     tool(args, rootpass)
 
-    print("\n4/7 Xray-мост (резервный путь для prova/provb)")
+    print("\n4/6 Xray-мост (резервный путь для prova/provb)")
     tool(["build-xray-bridge.py", "deploy", "--host", host], rootpass, ok=(0, 1))
 
-    print("\n5/7 nft vpnredir + udpmark, dnsmasq, боевой крон")
+    print("\n5/6 nft vpnredir + udpmark, dnsmasq, боевой крон")
     must("sed -n '1,/discord-udp.sh$/p' /etc/rc.local > /tmp/nft.sh && sh /tmp/nft.sh; rm -f /tmp/nft.sh",
          "nft-таблицы vpnredir/udpmark из rc.local")
     must("chmod 755 /etc/rc.local; chmod 600 /etc/crontabs/root", "режимы rc.local и кронтаба")
@@ -347,22 +335,7 @@ def cmd_deploy(webpass, rootpass, host="192.168.1.1"):
          "/etc/init.d/dnsmasq restart", "dnsmasq -> 94.140.14.14")
     must("/etc/init.d/cron start", "боевой крон (только после конфига)")
 
-    print("\n6/7 полоса zapret: движок, снятие наследной blanket-таблицы, старт в socks-режиме")
-    # Движок tpws - бинарь, а не скрипт (push-router-scripts его не несёт): заливаем отдельно,
-    # идемпотентно по sha256. Затем stop (снимает наследную таблицу inet zapret и гасит
-    # прозрачный tpws) и start (socks-движок + хосты полосы в zapret-socks).
-    tool(["upload-tpws.py", "--host", host, "--pass", rootpass], rootpass, ok=(0, 1))
-    o, _ = run("sh /opt/etc/zapret.sh stop 2>&1 | tail -6")
-    print(o)
-    o, _ = run("sh /opt/etc/zapret.sh start 2>&1 | tail -8")
-    print(o)
-    o, _ = run("sh /opt/etc/zapret.sh status 2>&1 | head -16")
-    print(o)
-    if "tpws жив" not in o:
-        print("!! ВНИМАНИЕ: полоса не поднялась (см. вывод выше) - обычно нет движка "
-              "out/zapret-tpws-armv5/tpws на этом ноутбуке")
-
-    print("\n7/7 проверки")
+    print("\n6/6 проверки")
     for c in ["pidof sing-box >/dev/null && echo PROC-OK || echo PROC-FAIL",
               "/tmp/sing-box version 2>/dev/null | head -1",
               "netstat -tln | grep -E ':7878|:5335|:9090|:9091' | wc -l",

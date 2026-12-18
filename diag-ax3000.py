@@ -25,6 +25,10 @@
             прыжки селектора, эпизоды деградации, время на халяве, рестарты/OOM,
             клиентские сбои по журналу монитора; вердикт «в разы лучше»         (~10 сек)
             --save-baseline фиксирует линию «до» в out/monitor/baseline-v45.json
+            --hours N — сводка «последние N часов» по архиву журнала (показатели окна,
+            покрытие по часам, разбивка по дням) вместо сравнения с линией v4.6
+  run       залить локальный .sh на роутер и выполнить: run <файл.sh> [аргументы…] —
+            аргументы уходят скрипту позиционными ($1, $2…)                 (--timeout N)
   health    один экран: что живо (процесс, слушатели, тоннель, DNS, nft, крон, память)
   mem       инвентаризация памяти/флеша и что ещё можно освободить
   udp       работает ли UDP (XUDP) через ноды (route-action resolve)   (~2 мин)
@@ -45,10 +49,18 @@ import datetime
 import json
 import os
 import re
+import shlex
 import sys
 import time
 
 import paramiko
+
+# консоль Windows по умолчанию cp1251 — рамки/кириллица роняют print()
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:  # noqa: BLE001  (python без reconfigure — оставляем как есть)
+    pass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rotation_sync  # noqa: E402  (маркер подтянутых ротаций для health)
@@ -541,14 +553,17 @@ def mode_raw(run, cmd, timeout=60):
     return int(rc) if rc.isdigit() else 1
 
 
-def mode_run(run, path, timeout=120):
-    """run <локальный.sh> — залить скрипт чанками на роутер и выполнить (sh), затем удалить.
-    Для проверок/разовых процедур, которые неудобно писать однострочником."""
+def mode_run(run, path, timeout=120, script_args=()):
+    """run <локальный.sh> [аргументы…] — залить скрипт чанками на роутер и выполнить (sh), затем удалить.
+    Для проверок/разовых процедур, которые неудобно писать однострочником.
+    Аргументы после пути уходят скрипту позиционными ($1, $2…). 16.12: до этого окно
+    diag-log-24h.sh было вшито (24 ч), и сводка за другой период делалась копией скрипта."""
     with open(path, encoding="utf-8") as f:
         text = f.read()
     remote = "/tmp/diagax-run.sh"
     print(upload_text(run, remote, text))
-    o, e = run(f"sh {remote} 2>&1; printf '\\n__RC=%s\\n' \"$?\"", timeout=timeout)
+    args_line = "".join(" " + shlex.quote(a) for a in script_args)
+    o, e = run(f"sh {remote}{args_line} 2>&1; printf '\\n__RC=%s\\n' \"$?\"", timeout=timeout)
     run(f"rm -f {remote}")
     print(o or e)
     return 0
@@ -728,7 +743,99 @@ def print_metrics(title, m, mon=None):
               f"сбоев {mon['episodes']}, всего {mon['total_min']:.1f} мин, самый длинный {mon['max_min']:.1f} мин")
 
 
-def mode_outages(run, save_baseline=False):
+def parse_hours(value):
+    """--hours N: окно в часах, целое ≥ 1. Мусор — ошибка, а не «по умолчанию 24»: молчаливая
+    подмена окна дала бы сводку не за тот период (правило 51 — неизвестный флаг не должен
+    трактоваться как обычный запуск)."""
+    try:
+        h = int(str(value).strip())
+    except (TypeError, ValueError):
+        h = 0
+    if h < 1:
+        raise ValueError(f"--hours: нужно целое число часов >= 1, получено «{value}»")
+    return h
+
+
+def router_now(run):
+    """(epoch роутера, тот же момент в «наивном» домене журнала).
+    Штампы архива _ts_sec читает как местное время ПК — окно обязано считаться в том же домене,
+    иначе его край уезжает на разницу поясов ПК и роутера (у них час): последние час записей
+    выпадали бы из окна. epoch нужен только для журнала монитора (он в времени ПК)."""
+    try:
+        a, d, t = run("date +%s; date '+%Y-%m-%d %H:%M:%S'", timeout=15)[0].split()
+        return int(a), _ts_sec(d + " " + t)
+    except (ValueError, IndexError):
+        now = int(time.time())
+        return now, int(time.mktime(time.localtime(now)))
+
+
+def window_slice(lines, since, upto):
+    """строки архива со штампом в [since, upto] (наивный домен журнала, сек)."""
+    out = []
+    for ln in lines:
+        mt = TS_RE.match(ln)
+        if mt and since <= _ts_sec(mt.group(0).strip()) <= upto:
+            out.append(ln)
+    return out
+
+
+def hour_gaps(win, since, upto):
+    """(сколько часов касается окно, в скольких есть записи, пустые диапазоны (начало, конец)).
+    Журнал на роутере ротируется, архив — объединение слитых кусков: «0 переключений» говорит
+    о тишине только там, где записи за час есть."""
+    have = {ln[:13] for ln in win}                       # 'ГГГГ-ММ-ДД ЧЧ'
+    missing, start, prev = [], None, None
+    total, t = 0, since - since % 3600
+    while t <= upto:
+        total += 1
+        if time.strftime("%Y-%m-%d %H", time.localtime(t)) not in have:
+            if start is not None and t - prev > 3600:
+                missing.append((start, prev))
+                start = None
+            if start is None:
+                start = t
+            prev = t
+        t += 3600
+    if start is not None:
+        missing.append((start, prev))
+    return total, len(have), missing
+
+
+def print_window(run, lines, hours):
+    """сводка «последние N часов» по архиву журнала: показатели окна, покрытие, разбивка по дням.
+    Без сравнения с линией v4.5/v4.6 — то был разовый приём governor v4.6 (26.11)."""
+    def fmt(t, pattern="%Y-%m-%d %H:%M"):
+        return time.strftime(pattern, time.localtime(t))
+
+    now_epoch, now_naive = router_now(run)
+    since = now_naive - hours * 3600
+    win = window_slice(lines, since, now_naive)
+    print(f"\n━━━ окно {hours} ч: {fmt(since)} → {fmt(now_naive)} (время роутера) ━━━")
+    if not win:
+        print("  (в архиве нет записей за окно — журнал на роутере уже ротировался)")
+        return 1
+    mon = journal_stats(since + now_epoch - now_naive, now_epoch, shift=now_epoch - int(time.time()))
+    print_metrics(f"ОКНО {hours} ч", log_metrics(win), mon)
+    if not mon or not mon["samples"]:
+        print("  клиентских проб за окно нет: монитор RouterMonitor не пишет out/monitor/journal.log")
+    total, have, gaps = hour_gaps(win, since, now_naive)
+    gap_text = ", ".join(f"{fmt(a, '%d.%m %H')}–{fmt(b, '%d.%m %H')}" for a, b in gaps[:8])
+    print(f"  покрытие: записи в {have} из {total} часов"
+          + (f"; без записей: {gap_text}{'…' if len(gaps) > 8 else ''}" if gaps else ""))
+    print("--- по дням (время роутера) ---")
+    days = {}
+    for ln in win:
+        days.setdefault(ln[:10], []).append(ln)
+    for d in sorted(days):
+        md = log_metrics(days[d])
+        print(f"  {d}: строк {len(days[d])}, switch {md['switch']}, HOLD {md['hold']}, "
+              f"деградаций {md['episodes']} ({md['epi_min']:.0f} мин), RESTART {md['restart']}, "
+              f"OOM {md['oom']}, стартов sing-box {md['init']}")
+    print(f"\nсобытия окна построчно: python diag-ax3000.py run diag-log-24h.sh --timeout 120 {hours}")
+    return 0
+
+
+def mode_outages(run, save_baseline=False, hours=None):
     o, e = run("cat /opt/var/log/subhub/subhub.log 2>/dev/null", timeout=60)
     raw = o if o.strip() else e
     if not raw.strip():
@@ -741,6 +848,8 @@ def mode_outages(run, save_baseline=False):
     print(f"━━━ архив журнала ━━━\n{ARCHIVE}\nстрок: {len(lines)} (новых за этот раз: {added}); "
           f"период: {lines[0][:19] if lines else '-'} → {lines[-1][:19] if lines else '-'}")
     print(f"метка активации v4.6: {marker_ts or 'НЕ НАЙДЕНА (новый governor ещё не активирован)'}")
+    if hours:
+        return print_window(run, lines, hours)
     mb = log_metrics(before)
     ma = log_metrics(after) if after else None
     base = None
@@ -818,16 +927,10 @@ echo "sb_adj=$(cat /proc/$MAIN_SB/oom_score_adj 2>/dev/null)"
 echo "sb_orphan=$(echo $ORPHAN_SB | wc -w)"
 echo "listen=$(netstat -tln 2>/dev/null | grep -cE ':(7878|5335|9090|9091) ')"
 echo "xray=$(pidof xray | wc -w)"
-# 09.12.2026: проба тоннеля переведена с YouTube на Discord.
-# YouTube теперь уходит в ПОЛОСУ (rule-set zapret-direct -> outbound zapret-socks), и эта
-# проба мерила не тоннель, а полосу: RST от DPI давал 000 примерно в 3 пробах из 8
-# (замер 09.12: YT 5/8, Discord 8/8) - красная строка «тоннель не работает» была ложью.
-# Discord в полосу не входит и напрямую заблокирован (direct=000, через :9091 = 200),
-# поэтому код 200 говорит именно о тоннеле.
+# Проба тоннеля: Discord (напрямую заблокирован, direct=000, через :9091 = 200) —
+# код 200 говорит именно о тоннеле. YouTube для этой пробы не годится: RST от DPI
+# давал 000 примерно в 3 пробах из 8 (замер 09.12: YT 5/8, Discord 8/8).
 echo "tun=$(curl -s -o /dev/null -m 8 -w '%{http_code}' -x http://127.0.0.1:9091 https://discord.com/api/v9/gateway)"
-# Полоса: 3 пробы YouTube через :9091 (идёт в zapret-socks). Полоса флапает сама
-# (RST от DPI - отказы 25-40% проб), поэтому зелёным считается "хотя бы одна прошла".
-BANDOK=0; BANDI=0; while [ $BANDI -lt 3 ]; do BC=$(curl -s -o /dev/null -m 8 -w '%{http_code}' -x http://127.0.0.1:9091 https://www.youtube.com/generate_204); [ "$BC" = 204 ] && BANDOK=$((BANDOK+1)); BANDI=$((BANDI+1)); done; echo "band=$BANDOK/3"
 WAN=$(ip -4 route show default | grep -o 'src [0-9.]*' | awk '{print $2}' | head -1)
 echo "direct=$(curl -s -o /dev/null -m 6 --interface $WAN -w '%{http_code}' http://ya.ru/)"
 echo "dns_ru=$(timeout 6 nslookup ya.ru 127.0.0.1 2>/dev/null | grep -c 'Address: [0-9]')"
@@ -920,6 +1023,19 @@ dmesg 2>/dev/null | grep -c 'Out of memory: Killed'
 dmesg 2>/dev/null | grep 'Out of memory: Killed' | tail -3 | cut -c1-150
 echo "== службы-кандидаты (ещё работают?)"
 for n in mqtt_vccm miniupnpd umdns ince_upgrade smart_qos atd tmgr; do printf '%-14s %s\n' "$n" "$(pidof $n 2>/dev/null | wc -w)"; done
+echo "== Rss по процессам (КБ): anon=куча Go, shmem=страницы бинаря в tmpfs"
+for n in sing-box xray; do
+  for p in $(pidof $n 2>/dev/null); do
+    printf '%-9s pid=%-6s %s\n' "$n" "$p" "$(grep -E 'RssAnon|RssShmem|VmRSS' /proc/$p/status 2>/dev/null | tr -s ' ' | tr '\n' ' ')"
+  done
+done
+echo "== лимиты Go в живом процессе (должны быть НЕПУСТЫМИ: GOMEMLIMIT=48MiB GOGC=50)"
+for n in sing-box xray; do
+  for p in $(pidof $n 2>/dev/null); do
+    printf '%-9s pid=%-6s %s\n' "$n" "$p" "$(tr '\000' '\n' < /proc/$p/environ 2>/dev/null | grep -E '^(GOMEMLIMIT|GOGC)=' | tr '\n' ' ')"
+  done
+done
+echo "== пустое значение лимита = они не доехали до процесса (прошлый баг procd_set_param env)"
 """
 
 
@@ -952,17 +1068,6 @@ def rotator_freshness(m):
     return str(age), label, age <= ROT_MAX_AGE_S
 
 
-def band_ok(token: str) -> bool:
-    """Зелёная ли полоса по счётчику проб "x/3".
-
-    Полоса флапает сама: пробить SNI может DPI (RST после ClientHello), отказы 25-40%
-    проб - это её норма, а не поломка. Поэтому зелёным считается "хотя бы одна проба из
-    трёх прошла"; полный ноль = полоса мертва.
-    """
-    head = str(token).split("/")[0]
-    return head.isdigit() and int(head) >= 1
-
-
 def mode_health(run):
     """health — один экран: что живо, что нет. rc=0 если всё ОК."""
     o, _ = run(HEALTH_SH, timeout=120)
@@ -983,8 +1088,6 @@ def mode_health(run):
         ("слушатели 7878/5335/9090/9091", m.get("listen") == "4", f"{m.get('listen')}/4"),
         ("Xray-мост", m.get("xray") == "1", f"процессов: {m.get('xray')}"),
         ("тоннель пропускает трафик (Discord через :9091)", m.get("tun") == "200", f"код {m.get('tun')}"),
-        ("полоса YouTube через zapret-socks отвечает", band_ok(m.get("band", "0/3")),
-         f"проб {m.get('band', '?')} (полоса флапает сама: RST от DPI)"),
         ("канал напрямую (ya.ru)", m.get("direct") in ("200", "301", "302"), f"код {m.get('direct')}"),
         ("DNS .ru", int(m.get("dns_ru", "0")) >= 2, f"ответов {m.get('dns_ru')}"),
         ("DNS зарубежный", int(m.get("dns_fw", "0")) >= 1, f"ответов {m.get('dns_fw')}"),
@@ -1041,7 +1144,7 @@ def mode_mem(run):
   umdns         обнаружение устройств (Chromecast/принтер) между сетями
   ince_upgrade  автообновление прошивки
 самый большой резерв — сборка sing-box только с нужными модулями (72 МБ → ~30 МБ в RAM);
-второй по величине — Xray-мост (34 МБ в RAM + 6 МБ RSS), но без него пропадают ноды JERA/prova.
+второй по величине — Xray-мост (34 МБ в RAM + 6 МБ RSS), но без него пропадают ноды, подключённые через мост.
 отключение: /etc/init.d/<имя> stop; /etc/init.d/<имя> disable   (вернуть: enable; start)
 """)
 
@@ -1098,8 +1201,10 @@ def main():
 
     host, pw, save_config = HOST_DEFAULT, os.environ.get("ROUTER_PASS", PASS_DEFAULT), False
     save_baseline = "--save-baseline" in args
+    hours = None
     raw_cmd = None
     script = None
+    script_args = []
     it = iter(args)
     for a in it:
         if a == "--host":
@@ -1115,11 +1220,22 @@ def main():
             args_raw_timeout[0] = raw_timeout
         elif mode == "raw" and raw_cmd is None:
             raw_cmd = a
+        elif a == "--hours":
+            try:
+                hours = parse_hours(next(it, None))
+            except ValueError as ex:
+                print(ex)
+                sys.exit(1)
         elif mode == "run" and script is None:
             script = a
+        elif mode == "run":
+            script_args.append(a)          # всё после пути скрипта — ему позиционными
         else:
             print(f"неизвестный аргумент: {a}")
             sys.exit(1)
+    if hours is not None and mode != "outages":
+        print("--hours — только для outages: python diag-ax3000.py outages --hours 48")
+        sys.exit(1)
     if mode == "raw" and raw_cmd is None:
         print("raw: нужна команда: python diag-ax3000.py raw '<команда>'")
         sys.exit(1)
@@ -1136,10 +1252,10 @@ def main():
                                         registry=True),
         "registry": mode_registry,
         "raw": lambda run: mode_raw(run, raw_cmd, args_raw_timeout[0]),
-        "outages": lambda run: mode_outages(run, save_baseline),
+        "outages": lambda run: mode_outages(run, save_baseline, hours),
         "health": lambda run: mode_health(run) or 0,
         "mem": mode_mem,
-        "run": lambda run: mode_run(run, script, max(120, args_raw_timeout[0])),  # --timeout N для долгих скриптов
+        "run": lambda run: mode_run(run, script, max(120, args_raw_timeout[0]), script_args),  # --timeout N для долгих скриптов
         "udp": lambda run: mode_probe(run, UDP_PROBE_SH, "/tmp/udp-probe.sh", 300,
                                       "UDP (XUDP) ЧЕРЕЗ НОДЫ"),
         "discord": lambda run: show_sections(run, DISCORD_CMDS),

@@ -78,15 +78,11 @@ export ROUTER_PASS='<пароль root>'
 - python diag-ax3000.py raw 'logread | grep -c outbound/direct'
 - python diag-ax3000.py raw 'uptime; free -m; ps w | grep -a sing-box'
 
-**Действие.** Частая причина «видео не грузится» — полоса (обход DPI):
+**Действие.** Смотрите, через что идёт домен: если он в списках тоннеля —
+проверьте ноду (шаг 5 выше), если нет — проверьте прямой канал и правила:
 
-- python diag-ax3000.py raw 'sh /opt/etc/zapret.sh status'
-- python diag-ax3000.py raw 'sh /opt/etc/zapret.sh start'
-- python diag-ax3000.py raw 'nft delete table inet zapret'
-
-tpws мёртв, а маршрут полосы включён — поднимите полосу. Если в статусе есть
-строка про наличие наследной таблицы inet zapret — снимите её: в socks-режиме
-она ломает прямой leg sing-box.
+- python diag-ax3000.py raw 'cat /etc/sing-box/rulesets/learned-direct.json'
+- python diag-ax3000.py raw 'grep -a FALLBACK /opt/var/log/subhub/subhub.log | tail -20'
 
 ---
 
@@ -156,13 +152,11 @@ python diag-ax3000.py raw 'ls -l /tmp/sing-box'.
 1. Убедитесь, что стоит slim-ядро (экономия ~36 МБ):
    python restore114-upload.py --variant slim
 2. Инвентаризация памяти: python diag-ax3000.py mem
-3. Полоса гасится сама при нехватке памяти, но включённая полоса — это ещё
-   ~1–2 МБ; при необходимости sh /opt/etc/zapret.sh stop.
-4. Проверьте резерв свободной памяти:
+3. Проверьте резерв свободной памяти:
    python diag-ax3000.py raw 'cat /proc/sys/vm/min_free_kbytes' — значение по
    умолчанию провоцирует синхронное вытеснение, заданный резерв переводит его
    в фоновый режим.
-5. Не выполняйте на зажатом роутере операции с большими файлами — только
+4. Не выполняйте на зажатом роутере операции с большими файлами — только
    проверку размера.
 
 ---
@@ -180,13 +174,11 @@ python diag-ax3000.py raw 'ls -l /tmp/sing-box'.
 1. **Не запускайте** пробный инстанс sing-box и xray -test, если свободно
    меньше ~55 МБ — это главная причина OOM-цикла.
 2. Переключитесь на slim-ядро (п. 4).
-3. Остановите полосу, если она не нужна прямо сейчас:
-   python diag-ax3000.py raw 'sh /opt/etc/zapret.sh stop' (вернуть — start).
-4. Проверьте защиту основного sing-box от OOM-killer:
+3. Проверьте защиту основного sing-box от OOM-killer:
    python diag-ax3000.py raw 'cat /proc/<pid>/oom_score_adj' — ожидается -1000
    (ставит ватчдог). Пробный инстанс должен иметь oom_score_adj=1000, чтобы
    его убило первым.
-5. Тяжёлые исходящие потоки с LAN-клиентов — временная причина: найдите и
+4. Тяжёлые исходящие потоки с LAN-клиентов — временная причина: найдите и
    остановите закачку/скан, а не перезапускайте стек.
 
 ---
@@ -235,8 +227,7 @@ python diag-ax3000.py raw 'ls -l /tmp/sing-box'.
 | [OOM] | установка защиты основного sing-box от OOM-killer |
 
 Журнал sing-box (syslog): python diag-ax3000.py raw 'logread | grep sing-box |
-tail -30'. Полоса: python diag-ax3000.py raw 'grep -a ZAPRET
-/opt/var/log/zapret/zapret.log | tail -8'.
+tail -30'.
 
 ---
 

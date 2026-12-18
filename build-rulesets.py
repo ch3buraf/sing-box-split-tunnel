@@ -4,7 +4,8 @@
 
 Генерирует (в out/FINAL/rulesets/, формат source JSON, version 3):
   ru-blocked.json      — домены из runetfreedom/russia-blocked-geosite (последний релиз, ассет ru-blocked.txt)
-  blocked-subnets.json — ТОЛЬКО сервисные IPv4-подсети itdog (telegram, discord, meta, twitter)
+  blocked-subnets.json    — сервисные IPv4-подсети itdog (telegram, discord, meta, twitter) + GitHub-подсети (решение владельца)
+  discord-voice-subnets.json — CF anycast-срезы голоса Discord (UDP only); вынесены из blocked-subnets 10.12 (fix: 2ip.io → direct)
   itdog-inside.json    — домены из itdog Russia/inside-raw.lst
 Опционально (--with-hostings):
   hosting-subnets.json — подсети хостингов hetzner/digitalocean/ovh (по умолчанию ВЫКЛЮЧЕНО:
@@ -51,16 +52,31 @@ MIN_PREFIX = 16   # сети шире /16 — универсальные обл�
 ALLOW_BROAD = [   # исключения: широкие, но принадлежат самому заблокированному сервису (его AS)
     "57.144.0.0/14",   # Meta (Facebook/Instagram)
 ]
-EXTRA_SUBNETS = [  # голос Discord: узкие срезы Cloudflare, совпадают с nft-множеством udpmark (discord-udp.sh)
+EXTRA_SUBNETS = [  # superseded 10.12: CF-срезы -> DISCORD_VOICE, GitHub -> GITHUB_TUNNEL (см. ниже)
+]
+# Голос Discord (UDP): узкие срезы Cloudflare, совпадают с nft-множеством udpmark (discord-udp.sh).
+# 10.12 вынесены из blocked-subnets в ОТДЕЛЬНЫЙ ruleset discord-voice-subnets: anycast-блоки CF
+# держат тысячи чужих сайтов (2ip.io = 188.114.97.1), по IP-правилу для всего трафика они уезжали
+# в тоннель. Теперь матчатся только с network=udp (голос — UDP), TCP на них идёт direct.
+DISCORD_VOICE = [
     "162.159.128.0/20",
     "188.114.96.0/20",
     "104.29.128.0/19",  # 27.11 вечер: стримы Discord (ошибка 2007) шли на .136.189 / .142.124 — вне /20, напрямую 111/5 пакетов -> /19 (.128-.159);
                         # 26.11: голос Discord переехал (порты 193xx): было /21 (.152-.159, conntrack 153.204, 158.100);
                         # 27.11: «RTC отключено» в части каналов — 104.29.145.250, 148.78, 148.114 шли напрямую
                         # (114 пакетов туда / 5 обратно), 159.115 через тоннель жил (535/398) -> /20 (.144-.159)
-    # 27.11 GitHub (решение владельца «гит через тоннель, его блочат»): напрямую TLS виснет 5–20 с волнами.
-    # Домены — в user-tunnel.json; подсети здесь, т.к. ip_cidr в rule-set, который читают DNS-правила,
-    # ядро 1.14 отвергает («Legacy Address Filter Fields»). Нужны для git по SSH (нет имени хоста).
+    # 13.12: голос Discord живёт не только на Cloudflare — часть голосовых серверов арендуется
+    # в Google Cloud. Наблюдено на живом роутере (conntrack): 34.0.243.106:50004, 34.0.245.218:50013,
+    # 34.0.253.169:50013 — 120–121 пакетов отправлено, 0 байт ответа, mark=0, rule=final
+    # (то есть уходили в final:direct и резались). PTR -> *.bc.googleusercontent.com.
+    # /16 шире MIN_PREFIX — но это правило матчится ТОЛЬКО с network=udp (голос), в отличие от
+    # blocked-subnets, поэтому чужие UDP-сервисы Google не задеваются (TCP туда идёт direct).
+    "34.0.0.0/16",      # 13.12: Google Cloud — голос Discord (PTR bc.googleusercontent.com)
+]
+# 27.11 GitHub (решение владельца «гит через тоннель, его блочат»): напрямую TLS виснет 5–20 с волнами.
+# Домены — в user-tunnel.json; подсети здесь, т.к. ip_cidr в rule-set, который читают DNS-правила,
+# ядро 1.14 отвергает («Legacy Address Filter Fields»). Нужны для git по SSH (нет имени хоста).
+GITHUB_TUNNEL = [
     "140.82.112.0/20", "143.55.64.0/20", "185.199.108.0/22", "192.30.252.0/22",
 ]
 GEOIP_DIRECT_SOURCES = [
@@ -253,12 +269,24 @@ def build_subnets():
     dropped = sorted(c for c in all_vals
                      if ipaddress.ip_network(c).prefixlen < MIN_PREFIX and c not in ALLOW_BROAD)
     all_vals.difference_update(dropped)
-    all_vals.update(EXTRA_SUBNETS)
+    # 10.12: CF-срезы голоса Discord вынесены в ОТДЕЛЬНЫЙ ruleset discord-voice-subnets
+    # (матчится только с network=udp — TCP на anycast CF идёт direct, устраняя ложные срабатывания).
+    # В blocked-subnets остаются только GitHub-подсети (решение владельца) + itdog-сервисные.
+    all_vals.update(GITHUB_TUNNEL)
     if dropped:
         print("      отброшены (шире /%d — облако/CDN: %s" % (MIN_PREFIX, ", ".join(dropped)))
     vals = sorted(all_vals, key=lambda c: (ipaddress.ip_network(c).network_address, ipaddress.ip_network(c).prefixlen))
     write_ruleset("blocked-subnets", "ip_cidr", vals, {"source": srcs, "dropped_broad": dropped,
-                                                       "added": EXTRA_SUBNETS, "min_prefix": MIN_PREFIX})
+                                                       "added": GITHUB_TUNNEL, "min_prefix": MIN_PREFIX})
+    # Новый ruleset: голос Discord — только UDP, отдельный файл (10.12)
+    dv_vals = sorted(DISCORD_VOICE, key=lambda c: (ipaddress.ip_network(c).network_address, ipaddress.ip_network(c).prefixlen))
+    write_ruleset("discord-voice-subnets", "ip_cidr", dv_vals,
+                  {"source": "DISCORD_VOICE (build-rulesets.py)",
+                   "note": "Только UDP (network=udp в route.rules). Срезы голоса Discord: Cloudflare anycast + "
+                           "Google Cloud (13.12 — голос арендуется и в GCP, PTR *.bc.googleusercontent.com; "
+                           "вне CF уходил в final:direct и резался). "
+                           "10.12: вынесены из blocked-subnets чтобы TCP на CF шёл direct (2ip.io и т.п.).",
+                   "added": DISCORD_VOICE})
 
 
 def build_hostings():

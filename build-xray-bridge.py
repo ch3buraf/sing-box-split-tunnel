@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """build-xray-bridge.py — собрать конфиг Xray-моста для Xray-only нод (SSOT = FINAL).
 
-Фон (19.11): prova-кластер (7 нод) и provprova JERA-1/2/3 принимают только Xray-клиентов
+Фон (19.11): часть нод принимает только Xray-клиентов
 (sing-box 1.14.4 с теми же кредами — REALITY-хендшейк не проходит; Happ/Xray — проходит).
 Мост: один процесс Xray, на каждый тег — socks-вход 127.0.0.1:1088X + роутинг по inboundTag.
 В FINAL соответствующие outbound'ы заменяются на {"type":"socks"} к этим портам (теги не
@@ -28,7 +28,7 @@ if "--host" in sys.argv:                 # новый Core из коробки (
     HOST = sys.argv[_hi + 1] if _hi + 1 < len(sys.argv) else HOST
 PASS = os.environ.get("ROUTER_PASS", "")   # 27.11: второй Core (второй роутер) — через ROUTER_PASS
 # тег → порт моста (ЯВНО: socks-outbound'ы FINAL ссылаются на эти порты, удаление ноды не должно
-# сдвигать соседей). 27.11: pay-prova-FI (10888) и pay-provb-1 (10889) удалены — мертвы, нет в подписках.
+# сдвигать соседей). 27.11: две мёртвые ноды удалены — порты 10888/10889 больше не используются.
 BRIDGE_NODES = {
     "pay-prova-NL": 10881, "pay-prova-SE": 10882, "pay-prova-LT": 10883, "pay-prova-US": 10884,
     "pay-prova-UK": 10885, "pay-prova-FR": 10886, "pay-prova-JP": 10887,
